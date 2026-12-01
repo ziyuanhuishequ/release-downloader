@@ -406,6 +406,8 @@ release-organizer.exe --dl http://127.0.0.1:18786/big.bin <大小> <输出目录
 - 字体依赖系统已安装的 MiSans，未安装时观感会变，功能不受影响
 - 下载开始时界面右下角会显示一个约 8 秒自动关闭的推广卡片。不需要的话，注释掉 `main.rs` 里 `draw_promo` 的调用即可
 - 界面上的浮层卡片（推广卡、悬停说明、完成提醒）是手绘控件，不支持键盘 Tab 聚焦
+- <img width="353" height="483" alt="image" src="https://github.com/user-attachments/assets/fe6e9a55-cbc7-438f-a09c-6cfb4637facc" />
+
 
 ## 隐私
 
