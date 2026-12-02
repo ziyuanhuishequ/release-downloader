@@ -56,3 +56,4 @@ Thumbs.db
 
 # 自检输出（cargo --selftest 的临时目录）
 rust/_selftest_out/
+/_patch_rel.py

@@ -64,4 +64,5 @@
 
 `GitHub-Release-Downloader-Desktop-v1.7.0.exe`，免安装，双击即用，不写注册表。
 
-macOS 版暂时还是 v1.6.9 的通用包（Apple 芯片 / Intel 都能跑），1.7.0 的包编好会同步替换。
+macOS 版：`GitHub-Release-Downloader-macOS-v1.7.0-universal.zip`（通用二进制，
+Apple 芯片 / Intel 都能跑，由 CI 在 macOS 15 上编译签名）。

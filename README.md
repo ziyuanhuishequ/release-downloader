@@ -28,7 +28,7 @@
 | 用途 | 文件 |
 | --- | --- |
 | Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.7.0.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.0/GitHub-Release-Downloader-Desktop-v1.7.0.exe) |
-| macOS（Intel + Apple 芯片通用，暂时还是 1.6.9） | [`GitHub-Release-Downloader-macOS-v1.6.9-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.6.9/GitHub-Release-Downloader-macOS-v1.6.9-universal.zip) |
+| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.7.0-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.0/GitHub-Release-Downloader-macOS-v1.7.0-universal.zip) |
 | Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.6.0-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.6.0/GitHub-Release-Downloader-Ext-v1.6.0-chrome.zip) |
 | Firefox | [`GitHub-Release-Downloader-Ext-v1.6.0-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.6.0/GitHub-Release-Downloader-Ext-v1.6.0-firefox.zip) |
 
