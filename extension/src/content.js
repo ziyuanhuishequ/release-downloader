@@ -30,7 +30,11 @@
     promoUntil: 0,      // 重绘时靠它把浮层的 .on 状态恢复回来
     upd: null,          // 后台查到的「扩展有没有新版」
     updBusy: false,
-    updSkip: ''         // 用户点过「×」的版本号，同一版不再打扰
+    updSkip: '',         // 用户点过「×」的版本号，同一版不再打扰
+    // 「全部 N 个」的两步确认：第一次点只是把它改成「确认全下？」，再点一次才真下。
+    // 一次排几十个文件会把带宽摊平，每个都慢，还容易失败重试。
+    confirmAll: null,    // { n, until }
+    confirmT: 0
   };
 
   var CSS = [
@@ -150,6 +154,9 @@
     '.go2{border:3px solid #1A1E30;background:#FFFDF6;color:#1A1E30;font-weight:800;font-size:11.5px;padding:0 8px;cursor:pointer;box-shadow:3px 3px 0 #1A1E30;white-space:nowrap;font-family:inherit;line-height:1.25}',
     '.go2:hover{background:#FFF1DE}',
     '.go2:active{transform:translate(2px,2px);box-shadow:1px 1px 0 #1A1E30}',
+    '.go2.ask{background:#FFE2B8}',
+    '.go2.ask b{color:#8A3B06}',
+    '.go2.ask span{color:#A85A18}',
     '.go2 b{display:block;font-size:12.5px}',
     '.go2 span{display:block;font-weight:700;font-size:10px;color:#5B5F70}'
   ].join('');
@@ -568,6 +575,9 @@
     }).join('');
 
     var allSize = state.assets.reduce(function (s, a) { return s + (a.size || 0); }, 0);
+    // 「全部 N 个」按下后先变成「确认全下？」，6 秒内不点就恢复
+    var askAll = !!(state.confirmAll && state.confirmAll.n === state.assets.length &&
+      Date.now() < state.confirmAll.until);
 
     var html =
       '<div class="wrap">' +
@@ -606,9 +616,11 @@
                   : '勾选要下载的文件') +
               '</button>' +
               (state.assets.length ? (
-                '<button class="go2" id="goAll" title="把当前版本的全部文件加入下载队列">' +
-                  '<b>全部 ' + state.assets.length + ' 个</b>' +
-                  '<span>' + (allSize ? fmtSize(allSize) : '一键下载') + '</span>' +
+                '<button class="go2' + (askAll ? ' ask' : '') + '" id="goAll" title="' +
+                  (askAll ? '再点一次就把全部文件加入队列' : '把当前版本的全部文件加入下载队列') + '">' +
+                  (askAll
+                    ? '<b>确认全下 ' + state.assets.length + ' 个？</b><span>会平摊带宽，慢</span>'
+                    : '<b>全部 ' + state.assets.length + ' 个</b><span>' + (allSize ? fmtSize(allSize) : '一键下载') + '</span>') +
                 '</button>'
               ) : '') +
             '</div>' +
@@ -780,11 +792,28 @@
       enqueueList(list, go);
     });
 
-    // 一键全部：懒得上一个个勾的时候用，当前版本的全套文件一起下
+    // 一键全部：先问一句再下。
+    // 一次排几十个文件会把线路带宽摊薄，每个都慢，还容易失败重试；
+    // 很多用户只是「以为全下更快」，所以不给它一键直通。
     var goAll = root.getElementById('goAll');
     if (goAll) goAll.addEventListener('click', function () {
       var list = state.assets.slice();
       if (!list.length) return;
+      var now = Date.now();
+      var armed = !!(state.confirmAll && state.confirmAll.n === list.length &&
+        now < state.confirmAll.until);
+      if (!armed) {
+        state.confirmAll = { n: list.length, until: now + 6000 };
+        render();
+        if (state.confirmT) clearTimeout(state.confirmT);
+        state.confirmT = setTimeout(function () {
+          state.confirmAll = null;
+          render();
+        }, 6000);
+        return;
+      }
+      state.confirmAll = null;
+      if (state.confirmT) clearTimeout(state.confirmT);
       list.forEach(function (a) { state.picked[a.name] = true; });
       enqueueList(list, goAll);
     });

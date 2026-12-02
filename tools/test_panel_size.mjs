@@ -84,7 +84,14 @@ ok('面板打开时一个都没勾（按钮禁用）', go.disabled === true, go.
 ok('按钮文案引导用户自己勾', /勾选/.test(go.textContent), go.textContent.trim());
 const goAll = sr.getElementById('goAll');
 ok('底部有「全部 N 个」按钮', !!goAll && /全部 4 个/.test(goAll.textContent || ''), goAll && goAll.textContent);
+// 第一步只是「上膛」：按钮变成确认文案，不往后台塞任务
 goAll.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+await tick(120);
+const armed = sr.getElementById('goAll');
+ok('第一次点是确认态，不直接开下', (calls.enqueue[0] || []).length === 0 && /确认全下 4 个/.test(armed.textContent || ''),
+  armed && armed.textContent);
+// 再点一次才真的入队
+armed.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
 await tick(250);
 const items = calls.enqueue[0] || [];
 const byName = {};

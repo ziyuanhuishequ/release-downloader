@@ -133,7 +133,12 @@ sr.getElementById('selToggle').dispatchEvent(new w.MouseEvent('click', { bubbles
 await tick(80);
 ok('再点一下全部取消', sr.querySelectorAll('.row.sel').length === 0, String(sr.querySelectorAll('.row.sel').length));
 
-// 一键全部 → 3 个入队
+// 一键全部 → 先确认再入队（一次排一堆会把带宽摊平，所以不给一键直通）
+sr.getElementById('goAll').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+await tick(120);
+ok('第一次点「全部」只是进入确认态（不直接下）',
+  calls.enqueue.length === 0 && /确认全下 3 个/.test(sr.getElementById('goAll').textContent || ''),
+  sr.getElementById('goAll').textContent);
 sr.getElementById('goAll').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
 await tick(300);
 ok('一键全部把 3 个都交给后台', calls.enqueue.length === 1 && calls.enqueue[0].length === 3,
