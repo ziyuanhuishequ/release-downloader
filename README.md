@@ -25,17 +25,27 @@
 
 ## 下载
 
+**最新版就在同一个 Release（[v1.7.1](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)）里，桌面端和浏览器扩展都有**，
+不用在「桌面版」和「扩展版」两个页面之间来回找。
+
 | 用途 | 文件 |
 | --- | --- |
-| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.7.0.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.0/GitHub-Release-Downloader-Desktop-v1.7.0.exe) |
-| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.7.0-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.0/GitHub-Release-Downloader-macOS-v1.7.0-universal.zip) |
-| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.6.1-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.6.1/GitHub-Release-Downloader-Ext-v1.6.1-chrome.zip) |
-| Firefox | [`GitHub-Release-Downloader-Ext-v1.6.1-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.6.1/GitHub-Release-Downloader-Ext-v1.6.1-firefox.zip) |
+| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.7.1.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-Desktop-v1.7.1.exe) |
+| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.7.1-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-macOS-v1.7.1-universal.zip) |
+| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip) |
+| Firefox | [`GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip) |
 
-桌面版在 [v1.7.0](https://github.com/ziyuanhuishequ/release-downloader/releases/tag/v1.7.0)（同一个 Release 里还有
-`GitHub-Release-Downloader-Source-v1.7.0.zip` Rust 源码）；浏览器扩展在
-[ext-v1.6.1](https://github.com/ziyuanhuishequ/release-downloader/releases/tag/ext-v1.6.1)，
-每个历史版本都单独发一个 Release，方便回退。
+同一个 Release 里还有 `GitHub-Release-Downloader-Source-v1.7.1.zip`（Rust 源码）。
+从 v1.7.1 起不再给扩展单独发版本：**一个最新版 = 桌面端 + 扩展 + 源码**，页面上「Latest」
+那一条点进去四样都能看到。老版本仍然各自独立，方便回退。
+
+> **扩展 1.6.2 修了什么**：下载下来的文件名变成一串 UUID、没有后缀
+> （`7250d322-7d4e-4150-b692-c2121e18b8fe`），得自己加 `.zip` / `.exe` 才能用。
+> 原因在 Chrome 本身：只要有**任意一个**扩展注册了「接管下载文件名」的事件
+> （IDM、迅雷、各种下载管理器都会），浏览器就会忽略我们指定的文件名，而分片下载
+> 交出去的是内存里的 blob，本身不带名字，于是只剩地址里的 UUID。现在扩展自己也
+> 注册了这个事件，只把自己的名字抢回来；blob 还会按真实类型标注（zip / exe / dmg /
+> apk…），万一名字又被人抢，后缀至少是对的。
 
 **装扩展**：解压到固定目录（别放临时目录，删了扩展就失效）→ `chrome://extensions`
 （Edge 是 `edge://extensions`）→ 右上角开启「开发者模式」→「加载已解压的扩展程序」→ 选解压出来的文件夹。

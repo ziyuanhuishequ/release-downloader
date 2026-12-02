@@ -1537,6 +1537,9 @@ async function startSegmented(task, route, settings, order) {
     segSend({
       type: 'seg-start',
       id: task.id,
+      /* 资源名一起带过去：off.js 拼 blob 时要按后缀给 MIME，
+       * 不然 blob 是 octet-stream，浏览器连后缀都推不出来。 */
+      name: task.name || '',
       url: lanes[0] && lanes[0].url ? lanes[0].url : routeUrl(route, task.url),
       urls: lanes,
       size: task.size || 0,
@@ -1702,11 +1705,13 @@ async function onSegDone(m) {
   task.blobUrl = m.url;
   if (m.total) { task.total = m.total; task.size = task.size || m.total; }
   try {
-    markOurDownload(m.url);      // blob: 地址，登记一下更保险
+    var wantName = pathWithExt(task.path, task.name);
+    var wantConflict = task.tries > 0 ? 'overwrite' : 'uniquify';
+    markOurDownload(m.url, wantName, wantConflict);   // blob: 地址，登记名字 + 防误杀
     var id = await extDownload({
       url: m.url,
-      filename: task.path,
-      conflictAction: task.tries > 0 ? 'overwrite' : 'uniquify',
+      filename: wantName,
+      conflictAction: wantConflict,
       saveAs: false
     });
     task.downloadId = id;
@@ -1760,15 +1765,77 @@ function onSegError(m) {
 /* 扩展自己发起的下载先登记（地址做一次解码归一，浏览器可能把 %xx 等重新编码），
  * onCreated 里据此跳过，绝不误杀自己的任务。 */
 var ourDownloadUrls = new Set();
+/* 文件名登记表：normUrl -> { name, conflict, ts }
+ *
+ * 为什么需要它：Chrome 的规矩是「只要有任意扩展注册了 onDeterminingFilename，
+ * downloads.download() 里传的 filename 就一律被忽略」。分片下载最后交出去的是
+ * blob: 地址，blob 本身不带文件名，于是浏览器只能拿地址里那串 UUID 当名字 ——
+ * 用户看到的就是「7250d322-7d4e-4150-b692-c2121e18b8fe」，没有后缀，双击打不开。
+ * 下载管理器类扩展（IDM / 迅雷 / 各种「接管下载」）都会无条件注册这个事件，
+ * 所以我们也注册一份（见下方 onDeterminingFilename），只替自己的下载重新报一次
+ * 文件名，别人的下载原样放行。 */
+var wantNames = new Map();
 function normDlUrl(u) {
   try { return decodeURI(new URL(u).href); } catch (e) { return String(u || ''); }
 }
-function markOurDownload(url) {
+function markOurDownload(url, name, conflict) {
   var k = normDlUrl(url);
   if (!k) return;
   ourDownloadUrls.add(k);
-  setTimeout(function () { ourDownloadUrls.delete(k); }, 30000);
+  if (name) wantNames.set(k, { name: String(name), conflict: conflict || 'uniquify', ts: Date.now() });
+  setTimeout(function () {
+    ourDownloadUrls.delete(k);
+    var v = wantNames.get(k);
+    if (v && Date.now() - v.ts >= 25000) wantNames.delete(k);
+  }, 30000);
 }
+
+/* 判断是不是真·扩展名：KuroCat-5.1.3-x64-setup 里的「.3」不是后缀，
+ * 所以「点后面 2~10 位且不全是数字」才算，避免把版本号当类型。 */
+function hasFileExt(base) {
+  var m = String(base || '').match(/\.([A-Za-z0-9]{2,10})$/);
+  return !!m && !/^\d+$/.test(m[1]);
+}
+
+/* 路径补后缀：正常情况下 task.path 末尾就是资源名（自带 .exe/.zip），
+ * 但老队列、右键菜单、特殊资源名都可能给出没有扩展名的路径。
+ * 没有后缀的文件 Windows 会当成未知类型，用户还得自己改 —— 这里兜一下。 */
+function pathWithExt(path, name) {
+  var p = String(path || '').trim();
+  var n = String(name || '').trim();
+  if (!p) p = n || 'download.bin';
+  var base = p.split('/').pop() || '';
+  if (!hasFileExt(base)) {
+    var m = n.match(/\.[A-Za-z0-9]{1,10}$/);
+    if (m) p += m[0];
+  }
+  return p;
+}
+
+/* 文件名的最后一道保险：别的扩展能改我们的名字，我们也能把自己的名字改回来。
+ * 只认自己发起的下载（地址登记表或 byExtensionId === 本扩展），其余一律
+ * suggest({ filename: item.filename }) 原样放行，不去干扰别人的下载。 */
+try {
+  if (EXT.downloads && EXT.downloads.onDeterminingFilename) {
+    EXT.downloads.onDeterminingFilename.addListener(function (item, suggest) {
+      if (!item) { suggest(); return false; }
+      var rec = wantNames.get(normDlUrl(item.url || '')) || null;
+      if (!rec && item.byExtensionId && item.byExtensionId === EXT.runtime.id) {
+        var t = null;
+        for (var i = 0; i < tasks.length; i++) {
+          if (tasks[i].downloadId && tasks[i].downloadId === item.id) { t = tasks[i]; break; }
+        }
+        if (t && t.path) rec = { name: t.path, conflict: t.tries > 0 ? 'overwrite' : 'uniquify' };
+      }
+      if (rec && rec.name) {
+        suggest({ filename: rec.name, conflictAction: rec.conflict || 'uniquify' });
+      } else {
+        suggest({ filename: item.filename });
+      }
+      return false;
+    });
+  }
+} catch (e) {}
 function isOurRouteUrl(u) {
   var key = normDlUrl(u);
   return tasks.some(function (t) {
@@ -1967,11 +2034,13 @@ async function startTask(task, settings) {
       }
     }
     var dlUrl = routeUrl(route, task.url);
-    markOurDownload(dlUrl);      // 这条是我们自己发起的：onCreated 兜底千万别拦
+    var dlName = pathWithExt(task.path, task.name);
+    var dlConflict = task.tries > 0 ? 'overwrite' : 'uniquify';
+    markOurDownload(dlUrl, dlName, dlConflict);   // 这条是我们自己发起的：onCreated 兜底千万别拦
     var id = await extDownload({
       url: dlUrl,
-      filename: task.path,
-      conflictAction: task.tries > 0 ? 'overwrite' : 'uniquify',
+      filename: dlName,
+      conflictAction: dlConflict,
       saveAs: false
     });
     task.downloadId = id;

@@ -9,6 +9,31 @@
  * 片级调度是这里的核心：所有片共用一个线路池，谁快谁多拿连接，
  * 慢线路会被自动抽走分片，不必等整个任务重来。
  */
+/* 后缀 → MIME：拼好的 blob 必须带上真实类型。
+ * 带上以后即使文件名被别的扩展抢走（见 bg.js 里 onDeterminingFilename 的说明），
+ * 浏览器至少能按类型补出 .zip / .exe 后缀，文件还是能双击打开。 */
+var MIME_BY_EXT = {
+  zip: 'application/zip', '7z': 'application/x-7z-compressed', rar: 'application/vnd.rar',
+  gz: 'application/gzip', tgz: 'application/gzip', xz: 'application/x-xz',
+  bz2: 'application/x-bzip2', tar: 'application/x-tar', zst: 'application/zstd',
+  exe: 'application/vnd.microsoft.portable-executable', msi: 'application/x-msi',
+  msix: 'application/msix', appx: 'application/appx', dmg: 'application/x-apple-diskimage',
+  apk: 'application/vnd.android.package-archive', aab: 'application/octet-stream',
+  deb: 'application/vnd.debian.binary-package', rpm: 'application/x-rpm',
+  appimage: 'application/octet-stream', snap: 'application/octet-stream',
+  jar: 'application/java-archive', pdf: 'application/pdf',
+  txt: 'text/plain', md: 'text/markdown', json: 'application/json',
+  xml: 'application/xml', csv: 'text/csv',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  svg: 'image/svg+xml', webp: 'image/webp', ico: 'image/x-icon',
+  mp4: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska',
+  mp3: 'audio/mpeg', wav: 'audio/wav', flac: 'audio/flac', m4a: 'audio/mp4'
+};
+function mimeOf(name) {
+  var m = String(name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+  return (m && MIME_BY_EXT[m[1]]) || 'application/octet-stream';
+}
+
 (function () {
   'use strict';
 
@@ -26,6 +51,7 @@
   var LANE_DEAD_MS = 90000;       // 判死后冷却多久（线路池由后台轮换）
   var PART_OK_BPS = 320 * 1024;   // 单片的绝对速度门槛，够快就不折腾
   var STARVE_MS = 25000;          // 全线无空位且无进展，这么久就认输交给后台
+
 
   function post(payload) {
     var m = Object.assign({ target: 'bg' }, payload);
@@ -521,8 +547,8 @@
       stopTick(job);
       if (job.aborted) return;
       var blobs = job.parts.map(function (p) { return new Blob(p.chunks); });
-      // 必须带上 octet-stream：Blob 不带类型时 Chrome 会当成文本，存盘会多出 .txt 后缀
-      var all = new Blob(blobs, { type: 'application/octet-stream' });
+      // blob 必须带类型：不带类型时 Chrome 会当成文本/未知类型，存盘连后缀都补不出来
+      var all = new Blob(blobs, { type: mimeOf(job.name) });
       if (all.size !== total) throw new Error('拼装后大小不对');
       var url = URL.createObjectURL(all);
       jobs.delete(job.id);
@@ -540,7 +566,7 @@
     if (!raw.length) return;
     var perLane = Math.max(2, Math.min(LANE_MAX_CONC, msg.threads || LANE_CONC));
     var job = {
-      id: msg.id, size: msg.size || 0, perLane: perLane,
+      id: msg.id, name: msg.name || '', size: msg.size || 0, perLane: perLane,
       lanes: raw.map(function (o, i) { return newLane(o, i, perLane); }),
       ctrl: new AbortController(), received: 0, total: 0, speed: 0,
       lastT: 0, lastB: 0, aborted: false, aborts: [], parts: null, tick: 0,
