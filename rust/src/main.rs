@@ -2550,6 +2550,9 @@ struct App {
     outdir_seen: String,
     /// 一轮下载结束后弹出的「是否打开文件夹」询问
     done_info: Option<DoneInfo>,
+    /// 「全部下载」的二次确认：点下去先弹框，确认了才真的全勾 + 开跑。
+    /// 存的是（文件数, 总字节），弹框里要把这两个数说清楚。
+    confirm_all: Option<(usize, u64)>,
     demo_start: bool,
     scroll_top: bool,
     demo: bool,
@@ -2679,13 +2682,20 @@ impl App {
             pending,
             show_pending: has_pending,
             outdir_seen: outdir_dbg.clone(),
-            done_info: if std::env::var("RO_DIALOG").is_ok() {
+            done_info: if std::env::var("RO_DIALOG").map(|v| v != "all").unwrap_or(false) {
                 // 截图自查用：直接摆出「下载完成」询问框
                 Some(DoneInfo {
                     ok: 3,
                     failed: 0,
                     outdir: outdir_dbg.clone(),
                 })
+            } else {
+                None
+            },
+            // 截图自查用：RO_DIALOG=all 直接把「全部下载」确认框摆出来
+            // （0 表示「按当前列表实时取」，扫描完才拿得到真实数字）
+            confirm_all: if std::env::var("RO_DIALOG").map(|v| v == "all").unwrap_or(false) {
+                Some((0, 0))
             } else {
                 None
             },
@@ -3008,14 +3018,42 @@ impl App {
                     .iter()
                     .filter(|p| p.status == "完成" || p.status == "失败" || p.status == "已取消")
                     .count();
-                let frac = if total > 0 {
+                // 进度按「字节」算，不按「完成了几个文件」算。
+                //
+                // 按文件算的话：3 个文件在前两个下完之前一直是 0%，下完第一个
+                // 才「啪」跳到 33% —— 用户看到的是一根不动的条，还以为卡死了。
+                // 按字节算从第一个字节开始就往前走，这才是「全程都有进度」。
+                let bytes_total: u64 = s.iter().map(|p| p.total).sum();
+                let bytes_recv: u64 = s
+                    .iter()
+                    .map(|p| if p.total > 0 { p.received.min(p.total) } else { p.received })
+                    .sum();
+                let frac = if bytes_total > 0 {
+                    bytes_recv as f32 / bytes_total as f32
+                } else if total > 0 {
+                    // 连体积都还没拿到（极少数：服务端没给 Content-Length）
                     done as f32 / total as f32
                 } else {
                     0.0
                 };
-                (done, total, frac)
+                (done, total, frac.clamp(0.0, 1.0))
             }
             None => (0, 0, 0.0),
+        }
+    }
+
+    /// 整体已下字节 / 总字节，用来在进度条下面写「1.2 GB / 3.4 GB」
+    fn bytes_overall(&self) -> (u64, u64) {
+        match self.progress_snapshot() {
+            Some(s) => {
+                let need: u64 = s.iter().map(|p| p.total).sum();
+                let recv: u64 = s
+                    .iter()
+                    .map(|p| if p.total > 0 { p.received.min(p.total) } else { p.received })
+                    .sum();
+                (recv, need)
+            }
+            None => (0, 0),
         }
     }
 
@@ -4400,6 +4438,161 @@ impl App {
             self.done_info = None;
         }
     }
+
+    /// 「全部下载」前的二次确认。
+    ///
+    /// 一次排两百多个文件，线路带宽是要被摊薄的：每个文件都慢，连接数也顶不住，
+    /// 中途失败还得一个个重试 —— 所以不能点一下就闷头开跑。这里把「多少个、多大、
+    /// 代价是什么」摆清楚，让用户自己决定。
+    fn draw_confirm_all(&mut self, ctx: &egui::Context) {
+        let Some((n0, b0)) = self.confirm_all else {
+            return;
+        };
+        // 0 = 按当前列表实时取（截图自查走这条路，构造 App 时列表还没扫回来）
+        let (n, bytes) = if n0 == 0 {
+            (
+                self.rows.len(),
+                self.rows.iter().map(|r| r.size).sum::<u64>(),
+            )
+        } else {
+            (n0, b0)
+        };
+        if n == 0 {
+            // 列表还没扫回来就啥也不画（调试入口会等着，扫完自然出来）；
+            // 真点了「全部下载」但列表是空的，也直接收掉
+            if n0 > 0 {
+                self.confirm_all = None;
+            }
+            return;
+        }
+        ctx.request_repaint();
+
+        let screen = ctx.screen_rect();
+        let mut veil_clicked = false;
+        egui::Area::new(egui::Id::new("all-veil"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    egui::Rounding::same(0.0),
+                    egui::Color32::from_rgba_unmultiplied(26, 30, 48, 110),
+                );
+                veil_clicked = resp.clicked();
+            });
+
+        let mut yes = false;
+        let mut no = false;
+        egui::Area::new(egui::Id::new("all-card"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -10.0))
+            .show(ctx, |ui| {
+                pixel_card(ui, egui::vec2(24.0, 20.0), |ui| {
+                    ui.set_width(470.0);
+
+                    ui.horizontal(|ui| {
+                        // 像素风的感叹号方块，跟「下载完成」那张卡一个路子
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(r, egui::Rounding::same(0.0), SUN);
+                        p.rect_stroke(
+                            r,
+                            egui::Rounding::same(0.0),
+                            egui::Stroke::new(3.0, INK),
+                        );
+                        let c = r.center();
+                        p.line_segment(
+                            [c + egui::vec2(0.0, -9.0), c + egui::vec2(0.0, 3.0)],
+                            egui::Stroke::new(4.0, INK),
+                        );
+                        p.circle_filled(c + egui::vec2(0.0, 9.5), 2.5, INK);
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(1.0);
+                            ui.label(
+                                egui::RichText::new(format!("真的要把这 {} 个文件全下吗？", n))
+                                    .font(px(20.0))
+                                    .color(INK),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "合计约 {}，包含列表里其他版本的产物",
+                                    fmt_size(bytes)
+                                ))
+                                .font(pr(13.0))
+                                .color(TEXT2),
+                            );
+                        });
+                    });
+
+                    ui.add_space(14.0);
+                    // 把代价说清楚，而不是只问一句「确定吗」
+                    for line in [
+                        "带宽要摊到每个文件上：文件越多，单个越慢，总时间并不会更短；",
+                        "几十上百个任务一起排队，连接数顶到上限，掉队的还要重试；",
+                        "想全收又不想拖慢：先按系统筛一遍，再挑一个版本，分批下。",
+                    ] {
+                        ui.horizontal(|ui| {
+                            let (d, _) = ui.allocate_exact_size(
+                                egui::vec2(6.0, 6.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(d, egui::Rounding::same(0.0), CORAL);
+                            ui.add_space(7.0);
+                            ui.label(egui::RichText::new(line).font(pr(13.5)).color(TEXT2));
+                        });
+                        ui.add_space(3.0);
+                    }
+
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        // 主按钮给「取消」：这本来就是个不推荐的入口
+                        if pixel_button(
+                            ui,
+                            "算了，我去挑",
+                            152.0,
+                            44.0,
+                            BtnKind::Primary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            no = true;
+                        }
+                        ui.add_space(10.0);
+                        if pixel_button(
+                            ui,
+                            "仍然全部下载",
+                            160.0,
+                            44.0,
+                            BtnKind::Ghost,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            yes = true;
+                        }
+                    });
+                });
+            });
+
+        if yes {
+            self.confirm_all = None;
+            for r in self.rows.iter_mut() {
+                r.selected = true;
+            }
+            if self.probing {
+                self.pending_download = true;
+            } else {
+                self.start_download();
+            }
+        } else if no || veil_clicked {
+            self.confirm_all = None;
+        }
+    }
 }
 
 /// 可拖拽的列分隔条：返回这一帧水平拖动的像素（0 = 没在拖）
@@ -4589,7 +4782,7 @@ impl App {
             ui.set_max_width(content_w - 42.0);
             ui.set_min_height(list_h - 28.0);
 
-            // ---- 标题 + 批量操作
+            // ---- 标题行：名称 + 统计（右边只挂「重新测速」）
             ui.horizontal(|ui| {
                 let (mark, _) =
                     ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
@@ -4616,7 +4809,7 @@ impl App {
                         ui,
                         if probing { "测速中…" } else { "重新测速" },
                         96.0,
-                        28.0,
+                        26.0,
                         BtnKind::Ghost,
                         !self.rows.is_empty() && !probing,
                     )
@@ -4624,29 +4817,59 @@ impl App {
                     {
                         *do_probe = true;
                     }
-                    for (label, folder) in [
-                        ("仅安卓", "Android"),
-                        ("仅 Linux", "Linux"),
-                        ("仅 macOS", "macOS"),
-                        ("仅 Windows", "Windows"),
-                    ] {
-                        if pixel_button(ui, label, 0.0, 28.0, BtnKind::Ghost, true).clicked() {
-                            for r in self.rows.iter_mut() {
-                                r.selected = r.folder == folder;
-                            }
-                        }
-                    }
-                    if pixel_button(ui, "全不选", 0.0, 28.0, BtnKind::Ghost, true).clicked() {
-                        for r in self.rows.iter_mut() {
-                            r.selected = false;
-                        }
-                    }
-                    if pixel_button(ui, "全选", 0.0, 28.0, BtnKind::Ghost, true).clicked() {
-                        for r in self.rows.iter_mut() {
-                            r.selected = true;
-                        }
-                    }
                 });
+            });
+
+            // ---- 操作行：勾选 + 按系统筛
+            //
+            // 单独占一行是有原因的：这一排按钮加起来六百多像素，原先挤在标题行里，
+            // 窗口一窄（最小限制 960）就从右边往左顶，直接压在「共 N 个 · 已选 M」上。
+            // 换成 horizontal_wrapped 之后，窄了自动折行，宁可多一行也不叠字。
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let ready = !self.rows.is_empty();
+                if pixel_button(ui, "全选", 0.0, 26.0, BtnKind::Ghost, ready).clicked() {
+                    for r in self.rows.iter_mut() {
+                        r.selected = true;
+                    }
+                }
+                ui.add_space(4.0);
+                if pixel_button(ui, "全不选", 0.0, 26.0, BtnKind::Ghost, ready).clicked() {
+                    for r in self.rows.iter_mut() {
+                        r.selected = false;
+                    }
+                }
+                ui.add_space(10.0);
+                for (label, folder) in [
+                    ("仅 Windows", "Windows"),
+                    ("仅 macOS", "macOS"),
+                    ("仅 Linux", "Linux"),
+                    ("仅安卓", "Android"),
+                ] {
+                    if pixel_button(ui, label, 0.0, 26.0, BtnKind::Ghost, ready)
+                        .on_hover_text(format!(
+                            "把勾选换成只勾{}的文件",
+                            label.trim_start_matches('仅')
+                        ))
+                        .clicked()
+                    {
+                        for r in self.rows.iter_mut() {
+                            r.selected = r.folder == folder;
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                // 排在整排的最末位（离标题、离主按钮都最远），标签也不带数字 ——
+                // 「全部下载 256 个」这种写法本身就在怂恿用户一次全下。
+                // 真点了也不直接开跑，先弹框把代价说清楚（draw_confirm_all）。
+                ui.add_space(16.0);
+                if pixel_button(ui, "全部下载", 0.0, 26.0, BtnKind::Ghost, ready)
+                    .on_hover_text("把列表里所有文件（含其他版本）一起排队，会先弹窗确认")
+                    .clicked()
+                {
+                    let bytes: u64 = self.rows.iter().map(|r| r.size).sum();
+                    self.confirm_all = Some((self.rows.len(), bytes));
+                }
             });
 
             ui.add_space(6.0);
@@ -5205,7 +5428,6 @@ impl eframe::App for App {
         let mut do_scan = false;
         let mut do_probe = false;
         let mut do_download = false;
-        let mut do_download_all = false;
         let mut do_cancel = false;
         let mut do_open = false;
         let mut do_resume = false;
@@ -5384,7 +5606,22 @@ impl eframe::App for App {
                             |ui| {
                                 ui.add_space(14.0);
                                 let head = if total > 0 {
-                                    format!("{}/{}   {:.0}%", done, total, frac * 100.0)
+                                    // 百分比是「按字节」的，所以从第一秒就在动；
+                                    // 后面再挂上「已下 / 总共」，大文件下到一半
+                                    // 也能一眼看出来到底走了多少
+                                    let (recv_n, need_n) = self.bytes_overall();
+                                    if need_n > 0 {
+                                        format!(
+                                            "{}/{} 个 · {:.0}% · {} / {}",
+                                            done,
+                                            total,
+                                            frac * 100.0,
+                                            fmt_size(recv_n),
+                                            fmt_size(need_n)
+                                        )
+                                    } else {
+                                        format!("{}/{} 个 · {:.0}%", done, total, frac * 100.0)
+                                    }
                                 } else {
                                     "等待任务".to_string()
                                 };
@@ -5456,25 +5693,10 @@ impl eframe::App for App {
                                             do_download = true;
                                         }
                                     }
-                                    ui.add_space(10.0);
-                                    // 一键全部：懒得一个个勾的时候用（含所有版本）
-                                    if pixel_button(
-                                        ui,
-                                        &format!("全部下载（{}）", self.rows.len()),
-                                        0.0,
-                                        48.0,
-                                        BtnKind::Ghost,
-                                        ready,
-                                    )
-                                    .on_hover_text("勾选列表里全部文件并立即开始（含其他版本）")
-                                    .clicked()
-                                    {
-                                        if self.probing {
-                                            self.pending_download = true;
-                                        } else {
-                                            do_download_all = true;
-                                        }
-                                    }
+                                    // 这里故意不再放「全部下载」：
+                                    // 底部是主操作区，200+ 个文件一键排队会把带宽摊成
+                                    // 一条线，速度惨不忍睹。它只是「偶尔真需要」的入口，
+                                    // 挪到文件列表标题旁边去了（还会二次确认）。
                                 }
                             },
                         );
@@ -5925,12 +6147,6 @@ impl eframe::App for App {
         if do_probe {
             self.start_probe(ctx);
         }
-        if do_download_all {
-            for r in self.rows.iter_mut() {
-                r.selected = true;
-            }
-            do_download = true;
-        }
         if do_download {
             self.start_download();
         }
@@ -5952,6 +6168,8 @@ impl eframe::App for App {
         self.draw_promo(ctx);
         // 下载完成后的询问框盖在一切之上
         self.draw_done(ctx);
+        // 「全部下载」的二次确认压在最上面
+        self.draw_confirm_all(ctx);
 
         // 截图自查用：RO_TIP=pre|token|latest 直接把对应说明钉在固定位置
         if let Some(which) = self.tip_force.clone() {
