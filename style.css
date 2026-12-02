@@ -121,6 +121,16 @@ header,main,footer{position:relative;z-index:1}
 }
 .btn-text:hover{transform:none;box-shadow:none;color:var(--coral)}
 .btn-sm{padding:8px 14px;font-size:13.5px;box-shadow:3px 3px 0 var(--ink)}
+/* B 站图标按钮：只有图标没有文字，尺寸跟 .btn-sm 对齐 */
+.bili{
+  width:38px;height:38px;display:inline-flex;align-items:center;justify-content:center;
+  border:2px solid var(--ink);background:var(--paper);color:var(--ink);
+  box-shadow:3px 3px 0 var(--ink);text-decoration:none;
+  transition:transform .12s,box-shadow .12s,background .12s,color .12s;
+}
+.bili svg{width:22px;height:22px;display:block}
+.bili:hover{transform:translate(2px,2px);box-shadow:1px 1px 0 var(--ink);background:#FB7299;color:#fff}
+.bili:active{transform:translate(3px,3px);box-shadow:none}
 .btn-lg{padding:15px 24px;font-size:16px}
 .bi{font-family:var(--mono);font-weight:700;font-size:15px}
 
@@ -351,6 +361,10 @@ details code{background:rgba(26,30,48,.07);padding:1px 5px;font:600 13px var(--m
 .foot-links{display:flex;justify-self:end;gap:18px}
 .foot-links a{text-decoration:none;font-size:13.5px;font-weight:700;opacity:.75}
 .foot-links a:hover{opacity:1;color:var(--coral)}
+.foot-links{align-items:center}
+.foot-links a.bili{opacity:1;width:30px;height:30px;box-shadow:2px 2px 0 var(--ink)}
+.foot-links a.bili svg{width:17px;height:17px}
+.foot-links a.bili:hover{background:#FB7299;color:#fff;box-shadow:1px 1px 0 var(--ink)}
 .foot-note{grid-column:1/-1;margin:12px 0 0;font-size:12px;color:var(--t3)}
 
 /* ---------- 入场动画 ---------- */
