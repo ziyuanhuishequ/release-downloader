@@ -5091,7 +5091,9 @@ impl eframe::App for App {
                             self.rows.len() - w - m - l - a
                         )
                     };
-                    if self.demo {
+                    // 演示模式只在显式要求时勾几个小文件（截图用），
+                    // 默认跟真实打开一样——一个都不勾，免得截图骗人
+                    if self.demo && std::env::var("RO_DEMOSEL").is_ok() {
                         for r in self.rows.iter_mut() {
                             r.selected = r.size <= 5_000_000;
                         }
