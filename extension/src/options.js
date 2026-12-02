@@ -113,40 +113,23 @@
     setTimeout(function () { tip.textContent = ''; }, 2000);
   }
 
-  function verNum(v) {
-    return String(v).replace(/^v/i, '').split('.').map(function (x) { return parseInt(x, 10) || 0; });
-  }
-  function cmpVer(a, b) {
-    for (var i = 0; i < 3; i++) {
-      if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0) ? 1 : -1;
-    }
-    return 0;
-  }
-
-  /* 检查扩展自身的更新：只认 ext-v 开头的标签，避免把桌面版 exe 当成扩展新版 */
+  /* 检查扩展自身的更新：只认 ext-v 开头的标签，避免把桌面版 exe 当成扩展新版。
+   * 走后台查而不是页面自己 fetch：后台有多通道（直连 + 镜像）兜底，
+   * 国内直连 api.github.com 经常直接超时，页面自己 fetch 就永远「检测失败」。 */
   async function checkUpdate() {
     var el = $('updInfo');
     el.textContent = '检测中…';
     el.style.color = '#8A7A64';
     try {
-      var res = await fetch('https://api.github.com/repos/ziyuanhuishequ/release-downloader/releases?per_page=30',
-        { headers: { Accept: 'application/vnd.github+json' } });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      var list = await res.json();
-      var best = null;
-      list.forEach(function (x) {
-        var tag = x.tag_name || '';
-        if (tag.indexOf('ext-v') !== 0) return;
-        var v = verNum(tag.slice(5));
-        if (!best || cmpVer(v, best.v) > 0) best = { v: v, tag: tag, url: x.html_url };
-      });
-      if (!best) throw new Error('Release 里还没有扩展版本');
-      if (cmpVer(best.v, verNum(curVer)) > 0) {
-        el.innerHTML = '发现新版 ' + best.tag + '，<a href="' + best.url +
-          '" target="_blank" rel="noreferrer">前往下载</a>';
+      var r = await bgSend('check-ext-update', { force: true });
+      if (!r || r.error) throw new Error((r && r.error) || '后台没响应');
+      if (!r.tag) throw new Error('Release 里还没有扩展版本');
+      if (r.hasUpdate) {
+        el.innerHTML = '发现新版 ' + r.tag + '（当前 v' + r.cur + '），' +
+          '<a href="' + (r.site || r.url) + '" target="_blank" rel="noreferrer">前往下载</a>';
         el.style.color = '#B0241C';
       } else {
-        el.textContent = '已是最新（v' + curVer + '）';
+        el.textContent = '已是最新（v' + r.cur + '）';
         el.style.color = '#087458';
       }
     } catch (e) {

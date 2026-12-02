@@ -190,6 +190,57 @@ function apiVia() {
   return apiChanCache === API_BASE ? '' : (new URL(apiChanCache).host);
 }
 
+/* ---------------- 扩展自身版本检查 ----------------
+ * 用户装的扩展不会自己升级（尤其从官网 zip 手动装的），所以后台主动查一次，
+ * 有新版就在图标上挂个角标、在面板顶部挂条横幅，点了直接去官网下载页。 */
+
+var EXT_UPD_TTL = 6 * 3600e3;    // 6 小时内本机缓存，不重复打 API
+var EXT_DL_SITE = 'https://ziyuanhuishequ.github.io/release-downloader/#download';
+var extUpdate = null;            // {cur, tag, ver, url, hasUpdate, ts}
+
+function extRepoPath() {
+  return String(APP_INFO.repo || '').replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '');
+}
+
+async function checkExtUpdate(force) {
+  var cur = extVersion();
+  if (!force && extUpdate && Date.now() - (extUpdate.ts || 0) < EXT_UPD_TTL) return extUpdate;
+  if (!force) {
+    try {
+      var cached = (await EXT.storage.local.get('extUpd')).extUpd;
+      if (cached && cached.cur === cur && Date.now() - (cached.ts || 0) < EXT_UPD_TTL) {
+        extUpdate = cached;
+        paintUpdBadge();
+        return cached;
+      }
+    } catch (e) {}
+  }
+  var out = { cur: cur, hasUpdate: false, ts: Date.now(), site: EXT_DL_SITE };
+  try {
+    var settings = await getSettings();
+    var list = await ghFetch('/repos/' + extRepoPath() + '/releases?per_page=30', settings);
+    var best = pickExtRelease(list, cur);
+    if (best) {
+      out.tag = best.tag;
+      out.ver = best.ver;
+      out.url = best.url;
+      out.hasUpdate = best.hasUpdate;
+    }
+  } catch (e) {
+    // 查不到就安静地算了：这只是提醒，不该弹错误框打扰下载
+    out.error = (e && e.message) || String(e);
+  }
+  extUpdate = out;
+  try { await EXT.storage.local.set({ extUpd: out }); } catch (e) {}
+  paintUpdBadge();
+  return out;
+}
+
+/* 角标优先显示正在下载的数量；没在下载时才用来提示「有新版本」 */
+function paintUpdBadge() {
+  updateBadge();
+}
+
 function normRelease(r, repo) {
   return {
     tag: r.tag_name,
@@ -989,8 +1040,18 @@ function updateBadge() {
   var n = pendingCount();
   try {
     if (!EXT.action || !EXT.action.setBadgeText) return;   // 老浏览器没有 action 也不该拖垮后台
-    EXT.action.setBadgeText({ text: n ? String(n) : '' });
-    EXT.action.setBadgeBackgroundColor({ color: '#FF6A3D' });
+    if (n) {
+      EXT.action.setBadgeText({ text: String(n) });
+      EXT.action.setBadgeBackgroundColor({ color: '#FF6A3D' });
+      return;
+    }
+    // 空闲时角标让给「有新版本」，别的都不显示
+    if (extUpdate && extUpdate.hasUpdate) {
+      EXT.action.setBadgeText({ text: '新' });
+      EXT.action.setBadgeBackgroundColor({ color: '#2ED3A5' });
+      return;
+    }
+    EXT.action.setBadgeText({ text: '' });
   } catch (e) {}
 }
 
@@ -2062,6 +2123,9 @@ function bgDispatch(msg, sender, respond) {
         case 'probe':
           respond(await probeRoutes(msg.url, msg.key, msg.force));
           break;
+        case 'check-ext-update':
+          respond(await checkExtUpdate(!!msg.force));
+          break;
         case 'routes': {
           var s = await getSettings();
           var stats0 = await loadStats();
@@ -2343,6 +2407,12 @@ try {
   try { await loadStats(); } catch (e) {}
   try { await refreshPool(false); } catch (e) {}
 })();
+
+/* 隔一会儿查扩展有没有新版（缓存命中时不发请求）。
+ * 放在线路池刷新之后，避免和它抢同一批镜像通道。 */
+setTimeout(function () {
+  checkExtUpdate(false).catch(function () {});
+}, 4000);
 
 /* GitHub 访问开关状态对齐：动态规则会跟着浏览器留到下次启动，
  * 但用户可能换过镜像、或上次用的镜像已经挂了，这里重新算一次。 */

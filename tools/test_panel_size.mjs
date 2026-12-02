@@ -78,9 +78,13 @@ ok('5.17 MB 的 apk 显示 5.2 MB', /5\.2 MB/.test(text));
 ok('6.57 MB 的 dmg 显示 6.6 MB', /6\.6 MB/.test(text));
 ok('不再出现「1 B / 637 B / 9 KB」这种摘要残渣', !/\b(1 B|637 B|9 KB|148 B|42 B)\b/.test(text), text.slice(0, 200));
 
-console.log('\n[2] 下载路径');
+console.log('\n[2] 默认不预勾 + 一键全部下载');
 const go = sr.getElementById('go');
-go.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+ok('面板打开时一个都没勾（按钮禁用）', go.disabled === true, go.textContent.trim());
+ok('按钮文案引导用户自己勾', /勾选/.test(go.textContent), go.textContent.trim());
+const goAll = sr.getElementById('goAll');
+ok('底部有「全部 N 个」按钮', !!goAll && /全部 4 个/.test(goAll.textContent || ''), goAll && goAll.textContent);
+goAll.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
 await tick(250);
 const items = calls.enqueue[0] || [];
 const byName = {};

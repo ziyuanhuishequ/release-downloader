@@ -53,3 +53,6 @@ Thumbs.db
 /_api_push.py
 /_body_*.md
 /_rel.json
+
+# 自检输出（cargo --selftest 的临时目录）
+rust/_selftest_out/

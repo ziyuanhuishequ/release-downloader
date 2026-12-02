@@ -13,8 +13,15 @@
       <div class="t1">Release 下载助手</div>
       <div class="t2">测速选线 · 自动归档 · 纯浏览器</div>
     </div>
+    <a class="bili" href="https://space.bilibili.com/175870152" target="_blank" rel="noopener" title="作者 B 站主页" aria-label="作者 B 站主页"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.6 3.2 9.7 6.3"/><path d="M17.4 3.2 14.3 6.3"/><rect x="2.8" y="6.4" width="18.4" height="14.2" rx="4"/><path d="M8.4 11v2.8"/><path d="M15.6 11v2.8"/></svg></a>
     <button class="ico" id="btnOptions" title="打开设置">设置</button>
   </header>
+
+  <!-- 有新版本才显出来（默认 hide），点了去官网下载页 -->
+  <div class="upd hide" id="updBar">
+    <span class="u1" id="updTxt">有新版本</span>
+    <button class="ub" id="updGo">去升级</button>
+  </div>
 
   <!-- GitHub 国内访问：开了以后 github.com 的页面会走整站镜像，下载照旧走线路池 -->
   <div class="boost" id="boost">

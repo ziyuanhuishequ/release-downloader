@@ -27,7 +27,10 @@
     panel: null,
     host: null,
     promoTimer: 0,
-    promoUntil: 0       // 重绘时靠它把浮层的 .on 状态恢复回来
+    promoUntil: 0,      // 重绘时靠它把浮层的 .on 状态恢复回来
+    upd: null,          // 后台查到的「扩展有没有新版」
+    updBusy: false,
+    updSkip: ''         // 用户点过「×」的版本号，同一版不再打扰
   };
 
   var CSS = [
@@ -39,6 +42,7 @@
     '.fab:active{transform:translate(2px,2px);box-shadow:2px 2px 0 #1A1E30}',
     '.fab svg{width:28px;height:28px;display:block}',
     '.fab .dot{position:absolute;right:-6px;top:-8px;background:#2ED3A5;border:2px solid #1A1E30;min-width:22px;height:22px;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;padding:0 4px}',
+    '.fab .newv{position:absolute;left:-8px;top:-8px;background:#FFECBE;border:2px solid #1A1E30;color:#965C06;font-size:10px;font-weight:800;line-height:1.5;padding:0 3px}',
     '.card{width:min(392px,calc(100vw - 40px));max-height:min(560px,calc(100vh - 60px));background:#FFFDF6;border:3px solid #1A1E30;box-shadow:6px 6px 0 rgba(26,30,48,.85);display:flex;flex-direction:column;overflow:hidden}',
     '.hd{display:flex;align-items:center;gap:8px;padding:10px 12px;background:#1A1E30;color:#FFF3DC}',
     '.hd .t{font-weight:700;font-size:13.5px;letter-spacing:.3px}',
@@ -48,6 +52,9 @@
     '.mir .lk{color:#782814;cursor:pointer;text-decoration:underline}',
     '.hd .x{width:22px;height:22px;border:2px solid #FFF3DC;background:transparent;color:#FFF3DC;cursor:pointer;font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center}',
     '.hd .x:hover{background:#FF6A3D;border-color:#FF6A3D;color:#fff}',
+    '.hd .bz{width:20px;height:20px;border:none;background:transparent;color:#FFF3DC;opacity:.8;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}',
+    '.hd .bz:hover{opacity:1;color:#FB7299}',
+    '.hd .bz svg{width:17px;height:17px;display:block}',
     '.bar{display:flex;gap:6px;padding:8px 10px;border-bottom:2px solid #1A1E30;background:#FFF3DC;flex-wrap:wrap;align-items:center}',
     '.tg{border:2px solid #1A1E30;background:#FFFDF6;padding:2px 8px;font-size:11.5px;cursor:pointer;font-weight:600;color:#5B5F70}',
     '.tg:hover{background:#fff}',
@@ -127,8 +134,31 @@
     '.rfoot{display:flex;align-items:center;gap:8px;padding:4px 8px;font-size:10.5px;color:#5B5F70}',
     '.rfoot .lk{margin-left:auto}',
     '.fl{padding:6px 10px;background:#EAFBF4;border-bottom:2px solid #1A1E30;font-size:11.5px;font-weight:700;color:#087458;line-height:1.4}',
-    '.fl.bad{background:#FDEBE5;color:#782814}'
+    '.fl.bad{background:#FDEBE5;color:#782814}',
+    // 顶部「发现新版本」横幅：一眼能看到，不挡操作
+    '.upd{display:flex;align-items:center;gap:7px;padding:6px 10px;background:#FFECBE;border-bottom:2px solid #1A1E30;font-size:11.5px;color:#965C06;font-weight:700}',
+    '.upd .u1{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.upd .ub{border:2px solid #1A1E30;background:#FF6A3D;color:#fff;font-size:11px;font-weight:800;padding:1px 7px;cursor:pointer;font-family:inherit;white-space:nowrap}',
+    '.upd .ub:hover{background:#FF7E55}',
+    '.upd .ux{border:none;background:none;color:#965C06;font-size:15px;line-height:1;cursor:pointer;padding:0 1px;font-family:inherit}',
+    // 筛选栏右侧的「全选 / 清空」
+    '.mini2{font-size:11px;color:#782814;cursor:pointer;text-decoration:underline;white-space:nowrap}',
+    '.mini2:hover{color:#C63020}',
+    // 底部两个按钮并排：主按钮下载选中的，副按钮一键下全部
+    '.goRow{display:flex;gap:6px;align-items:stretch}',
+    '.goRow .go{flex:1;min-width:0}',
+    '.go2{border:3px solid #1A1E30;background:#FFFDF6;color:#1A1E30;font-weight:800;font-size:11.5px;padding:0 8px;cursor:pointer;box-shadow:3px 3px 0 #1A1E30;white-space:nowrap;font-family:inherit;line-height:1.25}',
+    '.go2:hover{background:#FFF1DE}',
+    '.go2:active{transform:translate(2px,2px);box-shadow:1px 1px 0 #1A1E30}',
+    '.go2 b{display:block;font-size:12.5px}',
+    '.go2 span{display:block;font-weight:700;font-size:10px;color:#5B5F70}'
   ].join('');
+
+  /* 作者 B 站图标：内联 SVG，不额外请求图片 */
+  var BILI_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M6.6 3.2 9.7 6.3"/><path d="M17.4 3.2 14.3 6.3"/>' +
+    '<rect x="2.8" y="6.4" width="18.4" height="14.2" rx="4"/>' +
+    '<path d="M8.4 11v2.8"/><path d="M15.6 11v2.8"/></svg>';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -138,6 +168,12 @@
 
   // 设置异步读一次就够了（线路偏好、归档开关）
   getSettings().then(function (s) { state.settings = s; }).catch(function () {});
+  // 用户点过「×」的版本号：同一版不再弹横幅
+  try {
+    EXT.storage.local.get('extUpdSkip').then(function (r) {
+      if (r && r.extUpdSkip) { state.updSkip = r.extUpdSkip; if (state.host) render(); }
+    });
+  } catch (e) {}
 
   /* 当前页面在 github.com 上的路径。
    * 前缀型镜像（cors.isteed.cc/https://github.com/...）的 location.pathname 里带着
@@ -227,6 +263,12 @@
     return state.assets.filter(function (a) { return state.picked[a.name] && matchesFilter(a); });
   }
 
+  /* 当前筛选下是不是已经全勾上了：栏里那个「全选 / 清空」按钮靠它切换文案 */
+  function allPickedShown() {
+    var shown = state.assets.filter(matchesFilter);
+    return shown.length > 0 && shown.every(function (a) { return state.picked[a.name]; });
+  }
+
   async function loadAssets() {
     var d = detect();
     if (!d) return;
@@ -255,20 +297,13 @@
     }
     state.loading = false;
     await refreshHist();
-    // 默认勾选：小体积优先全选，大仓库只勾 Windows；已经下过的先不勾
-    var total = state.assets.length;
-    var autoWin = state.assets.some(function (a) { return platformOf(a.name) === 'win'; });
-    state.assets.forEach(function (a) {
-      var want = autoWin && total > 6 ? platformOf(a.name) === 'win' : true;
-      state.picked[a.name] = want && !state.hist[a.url];
-    });
-    if (!state.assets.some(function (a) { return state.picked[a.name]; })) {
-      state.assets.forEach(function (a) {
-        state.picked[a.name] = autoWin && total > 6 ? platformOf(a.name) === 'win' : true;
-      });
-    }
+    /* 一个都不预勾。
+     * 以前按「小仓库全选、大仓库只勾 Windows」自动勾，用户一打开面板就是一堆选中项，
+     * 想下的没勾、不该下的却勾上了。选哪些文件是用户的事，这里只负责把清单列清楚。 */
+    state.picked = {};
     render();
     if (state.assets.length) probeBest();
+    ensureUpdate();       // 顺手看一眼扩展有没有新版（后台有 6 小时缓存，几乎不打网络）
   }
 
   async function probeBest() {
@@ -281,6 +316,37 @@
     var res = await bgSend('probe', { url: target.url, key: state.repo + '@' + state.tag });
     state.probe = res && res.list ? res : { error: (res && res.error) || '测速失败' };
     render();
+  }
+
+  /* ---------- 扩展自身升级提醒 ----------
+   * 后台查（走它那套多通道 API，国内也能通），这里只负责展示：
+   * 面板顶部一条「发现新版本」+ 收起状态下图标左上角一个小「新」角标。 */
+
+  function updVisible() {
+    return !!(state.upd && state.upd.hasUpdate && state.upd.tag && state.updSkip !== state.upd.tag);
+  }
+
+  async function ensureUpdate(force) {
+    if (state.updBusy) return;
+    if (state.upd && !force) return;
+    state.updBusy = true;
+    try {
+      var res = await bgSend('check-ext-update', { force: !!force });
+      if (res && !res.error) state.upd = res;
+    } catch (e) {}
+    state.updBusy = false;
+    if (state.host) render();
+  }
+
+  function dismissUpdate() {
+    state.updSkip = (state.upd && state.upd.tag) || '';
+    try { EXT.storage.local.set({ extUpdSkip: state.updSkip }); } catch (e) {}
+    render();
+  }
+
+  function goUpgrade() {
+    var u = (state.upd && (state.upd.site || state.upd.url)) || APP_INFO.repo + '/releases';
+    bgSend('open-url', { url: u });
   }
 
   /* ---------- 下载队列 ---------- */
@@ -501,6 +567,8 @@
       return '<div class="tg ' + (state.filter === f[0] ? 'on' : '') + '" data-filter="' + f[0] + '">' + f[1] + '</div>';
     }).join('');
 
+    var allSize = state.assets.reduce(function (s, a) { return s + (a.size || 0); }, 0);
+
     var html =
       '<div class="wrap">' +
       (state.open ? (
@@ -509,10 +577,21 @@
             '<div class="t">Release 下载助手</div>' +
             (onMirror ? '<span class="mb">镜像</span>' : '') +
             '<div class="repo">' + esc(state.repo) + (state.tag ? ' · ' + esc(state.tag) : '') + '</div>' +
+            '<button class="bz" id="bili" title="作者 B 站主页">' + BILI_ICON + '</button>' +
             '<button class="x" id="close">×</button>' +
           '</div>' +
+          (updVisible() ? (
+            '<div class="upd">' +
+              '<span class="u1">发现新版本 ' + esc(state.upd.tag) + '，当前 v' + esc(state.upd.cur) + '</span>' +
+              '<button class="ub" id="updGo">去升级</button>' +
+              '<button class="ux" id="updX" title="这次不提醒">×</button>' +
+            '</div>'
+          ) : '') +
           '<div class="bar">' + filters +
             '<span class="cnt">' + picked.length + '/' + state.assets.length + ' 已选</span>' +
+            (state.assets.filter(matchesFilter).length
+              ? '<span class="mini2" id="selToggle">' + (allPickedShown() ? '清空' : '全选') + '</span>'
+              : '') +
           '</div>' +
           (state.flash ? '<div class="fl' + (state.flashBad ? ' bad' : '') + '">' + esc(state.flash) + '</div>' : '') +
           '<div id="qwrap">' + queueHtml() + '</div>' +
@@ -520,17 +599,29 @@
           '<div class="ft">' +
             '<div class="rt">' + routeHtml + '</div>' +
             (state.showRoutes ? routeListHtml() : '') +
-            '<button class="go" id="go"' + (picked.length ? '' : ' disabled') + '>下载 ' + picked.length + ' 个文件' +
-              (pickedSize ? '（' + fmtSize(pickedSize) + '）' : '') + '</button>' +
+            '<div class="goRow">' +
+              '<button class="go" id="go"' + (picked.length ? '' : ' disabled') + '>' +
+                (picked.length
+                  ? '下载 ' + picked.length + ' 个文件' + (pickedSize ? '（' + fmtSize(pickedSize) + '）' : '')
+                  : '勾选要下载的文件') +
+              '</button>' +
+              (state.assets.length ? (
+                '<button class="go2" id="goAll" title="把当前版本的全部文件加入下载队列">' +
+                  '<b>全部 ' + state.assets.length + ' 个</b>' +
+                  '<span>' + (allSize ? fmtSize(allSize) : '一键下载') + '</span>' +
+                '</button>'
+              ) : '') +
+            '</div>' +
             (onMirror ? '<div class="mir">经镜像 ' + esc(location.host) + ' 访问 · 下载走加速线路、不经过镜像 · <span class="lk" id="backGh">切回 GitHub 原站</span></div>' : '') +
-            '<div class="tip">保存到「下载/仓库名/系统」，可在扩展设置里改成平铺</div>' +
+            '<div class="tip">点文件名勾选 · 保存到「下载/仓库名/系统」，设置里可改平铺</div>' +
           '</div>' +
         '</div>'
       ) : (
-        '<div class="fab" id="fab">' +
+        '<div class="fab" id="fab"' + (updVisible() ? ' title="发现新版本 ' + esc(state.upd.tag) + '，点开面板查看"' : '') + '>' +
           '<svg viewBox="0 0 24 24" fill="none" stroke="#FFF3DC" stroke-width="2.6" stroke-linecap="square">' +
             '<path d="M12 3v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M4 19h16"/>' +
           '</svg>' +
+          (updVisible() ? '<span class="newv">新</span>' : '') +
           '<span class="dot">' + (state.assets.length || '') + '</span>' +
         '</div>'
       )) +
@@ -581,8 +672,12 @@
     var go = root.getElementById('go');
     if (go) {
       go.disabled = !picked.length;
-      go.textContent = '下载 ' + picked.length + ' 个文件' + (size ? '（' + fmtSize(size) + '）' : '');
+      go.textContent = picked.length
+        ? '下载 ' + picked.length + ' 个文件' + (size ? '（' + fmtSize(size) + '）' : '')
+        : '勾选要下载的文件';
     }
+    var tg = root.getElementById('selToggle');
+    if (tg) tg.textContent = allPickedShown() ? '清空' : '全选';
   }
 
   function wire(root) {
@@ -593,6 +688,11 @@
       render();
       startPoll();
       if (!state.assets.length && !state.loading) loadAssets(); else if (!state.probe) probeBest();
+    });
+
+    var bili = root.getElementById('bili');
+    if (bili) bili.addEventListener('click', function () {
+      bgSend('open-url', { url: AUTHOR.bili });
     });
 
     var close = root.getElementById('close');
@@ -655,38 +755,71 @@
       });
     });
 
+    // 升级横幅
+    var updGo = root.getElementById('updGo');
+    if (updGo) updGo.addEventListener('click', goUpgrade);
+    var updX = root.getElementById('updX');
+    if (updX) updX.addEventListener('click', dismissUpdate);
+
+    // 全选 / 清空：同一个按钮来回切，只作用于当前筛选下能看到的文件，跟眼睛看到的一致
+    var selToggle = root.getElementById('selToggle');
+    if (selToggle) selToggle.addEventListener('click', function () {
+      var shown = state.assets.filter(matchesFilter);
+      if (allPickedShown()) {
+        shown.forEach(function (a) { delete state.picked[a.name]; });
+      } else {
+        shown.forEach(function (a) { state.picked[a.name] = true; });
+      }
+      render();
+    });
+
     var go = root.getElementById('go');
-    if (go) go.addEventListener('click', async function () {
+    if (go) go.addEventListener('click', function () {
       var list = pickedAssets();
       if (!list.length) return;
-      go.disabled = true;
-      go.textContent = '正在加入下载队列…';
-      var settings = await getSettings();
-      var items = list.map(function (a) {
-        return {
-          url: a.url,
-          asset: a.name,
-          size: a.size,
-          owner: state.owner,
-          repo: state.repo.split('/')[1],
-          tag: state.tag,
-          path: buildPath({ owner: state.owner, repo: state.repo.split('/')[1], tag: state.tag, asset: a.name }, settings)
-        };
-      });
-      var res = await bgSend('enqueue', { items: items });
-      if (res && res.error) {
-        go.textContent = '加入失败：' + res.error;
-        return;
-      }
-      var extra = res.blocked ? '（' + res.blocked + ' 个已在队列）' : '';
-      go.textContent = '已加入 ' + res.added + ' 个' + extra;
-      showPromo();
-      // 面板不关：下载进度就显示在上面的队列里
-      startPoll();
-      var st0 = await bgSend('state', {});
-      if (st0 && st0.tasks) state.tasks = st0.tasks;
-      setTimeout(function () { render(); startPoll(); }, 400);
+      enqueueList(list, go);
     });
+
+    // 一键全部：懒得上一个个勾的时候用，当前版本的全套文件一起下
+    var goAll = root.getElementById('goAll');
+    if (goAll) goAll.addEventListener('click', function () {
+      var list = state.assets.slice();
+      if (!list.length) return;
+      list.forEach(function (a) { state.picked[a.name] = true; });
+      enqueueList(list, goAll);
+    });
+  }
+
+  /* 交给后台入队：勾选的、一键全部的、点单个文件的都走这里 */
+  async function enqueueList(list, btn) {
+    if (!list.length) return;
+    if (btn) { btn.disabled = true; btn.textContent = '加入中…'; }
+    var settings = await getSettings();
+    var items = list.map(function (a) {
+      return {
+        url: a.url,
+        asset: a.name,
+        size: a.size,
+        owner: state.owner,
+        repo: state.repo.split('/')[1],
+        tag: state.tag,
+        path: buildPath({ owner: state.owner, repo: state.repo.split('/')[1], tag: state.tag, asset: a.name }, settings)
+      };
+    });
+    var res = await bgSend('enqueue', { items: items });
+    if (res && res.error) {
+      if (btn) { btn.disabled = false; btn.textContent = '加入失败，再试一次'; }
+      flash('加入下载失败：' + res.error, true);
+      return;
+    }
+    showPromo();
+    // 面板不关：下载进度就显示在上面的队列里
+    startPoll();
+    var st0 = await bgSend('state', {});
+    if (st0 && st0.tasks) state.tasks = st0.tasks;
+    var extra = res && res.blocked ? '，' + res.blocked + ' 个已在队列' : '';
+    flash('已交给加速线路下载 ' + ((res && res.added) || 0) + ' 个文件' + extra);
+    setTimeout(function () { render(); startPoll(); }, 400);
   }
 
   function mount() {
@@ -707,6 +840,7 @@
     state.assets = [];
     state.probe = null;
     render();
+    ensureUpdate();
   }
 
   /* 面板里的一行提示，几秒后自己消失 */
@@ -765,6 +899,7 @@
         state.open = true;
         render();
         startPoll();
+        ensureUpdate();
         if (msg.auto) { autoDownload(msg.auto); return; }   // 后台兜底拦下来的下载
         if (!state.assets.length) loadAssets();
       }

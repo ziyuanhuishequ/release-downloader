@@ -16,8 +16,61 @@ var EXT = (IS_FF && typeof browser !== 'undefined' && browser && browser.runtime
 
 var APP_INFO = {
   name: 'GitHub Release 下载助手',
-  version: '1.5.1',
+  version: '1.6.0',
   repo: 'https://github.com/ziyuanhuishequ/release-downloader'
+};
+
+/* 版本号工具：1.10 必须大于 1.9，所以拆段比数字，不能直接比字符串。
+ * bg / options / popup 三处都要判断「有没有新版」，统一放这里，别各写一份。 */
+function verNum(v) {
+  return String(v == null ? '' : v).replace(/^v/i, '').trim()
+    .split(/[.\-+_]/)
+    .map(function (x) { return parseInt(x, 10) || 0; });
+}
+
+function cmpVer(a, b) {
+  var x = Array.isArray(a) ? a : verNum(a);
+  var y = Array.isArray(b) ? b : verNum(b);
+  for (var i = 0; i < Math.max(x.length, y.length); i++) {
+    var p = x[i] || 0, q = y[i] || 0;
+    if (p !== q) return p > q ? 1 : -1;
+  }
+  return 0;
+}
+
+/* 扩展当前跑着的版本：优先读 manifest（用户装的到底是什么版本），拿不到再退回常量 */
+function extVersion() {
+  try {
+    var m = EXT.runtime.getManifest();
+    if (m && m.version) return m.version;
+  } catch (e) {}
+  return APP_INFO.version;
+}
+
+/* 从 releases 列表里挑扩展的最新一版（tag 形如 ext-v1.5.1），和当前版本比一下。
+ * 返回 null 表示 Releases 里还没有扩展包（只有桌面版）。 */
+function pickExtRelease(list, curVersion) {
+  var best = null;
+  (list || []).forEach(function (x) {
+    var tag = (x && x.tag_name) || '';
+    if (tag.indexOf('ext-v') !== 0) return;
+    var v = verNum(tag.slice(5));
+    if (!best || cmpVer(v, best.v) > 0) {
+      best = { v: v, tag: tag, url: (x && x.html_url) || '', notes: (x && x.body) || '' };
+    }
+  });
+  if (!best) return null;
+  var cur = curVersion || extVersion();
+  best.cur = cur;
+  best.ver = best.tag.replace(/^ext-v/, '');
+  best.hasUpdate = cmpVer(best.v, verNum(cur)) > 0;
+  return best;
+}
+
+/* 作者主页：B 站。桌面版、扩展面板、弹窗、设置页、官网都指这一个地址 */
+var AUTHOR = {
+  bili: 'https://space.bilibili.com/175870152',
+  biliLabel: '作者 B 站主页'
 };
 
 /* 引流入口：和桌面版小卡片同一套地址，改这里三处（弹窗/页面面板/设置页）一起生效 */

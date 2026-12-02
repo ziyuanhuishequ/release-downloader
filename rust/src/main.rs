@@ -28,6 +28,8 @@ const META_EXT: &str = ".part.meta";
 /// 下载开始时弹出的小卡片里用到的两个地址
 const PROMO_URL: &str = "https://loomy.cgref.cn/qinxi";
 const MORE_URL: &str = "https://sucaizy.com";
+/// 作者 B 站主页：顶栏那个小电视图标点开就是它
+const AUTHOR_BILI: &str = "https://space.bilibili.com/175870152";
 
 /// 三处悬停说明的文案（标题, 正文）
 const TIP_LATEST: (&str, &str) = (
@@ -488,6 +490,8 @@ struct Row {
     selected: bool,
     /// 磁盘上已经下好的字节数（>0 说明这个文件有断点，可以直接续传）
     resume: u64,
+    /// 这是该仓库第几个 Release（0 = 最新），版本下拉按这个排序
+    rank: usize,
 }
 
 #[derive(Clone, Default)]
@@ -855,7 +859,7 @@ fn scan_repos(
         };
 
         let mut count = 0usize;
-        for rel in arr {
+        for (rel_idx, rel) in arr.iter().enumerate() {
             if rel["draft"].as_bool().unwrap_or(false) {
                 continue;
             }
@@ -886,8 +890,11 @@ fn scan_repos(
                         size: a["size"].as_u64().unwrap_or(0),
                         url: a["browser_download_url"].as_str().unwrap_or("").to_string(),
                         target: build_target_name(repo, &tag, name, &folder, &arch),
-                        selected: true,
+                        // 默认一个都不勾：以前全选，用户一进来看见「已选 30 个」，
+                        // 只想下一个也得先手动取消一半，纯属添乱
+                        selected: false,
                         resume: 0,
+                        rank: rel_idx,
                     });
                     let _ = platform;
                 }
@@ -1226,19 +1233,35 @@ fn read_meta(path: &PathBuf) -> Option<Meta> {
 }
 
 /// 断点已经下好的字节数：单连接是 <目标>.part，多连接是 <目标>.part0/1/2…
+///
+/// 注意不能简单相加：从分片退回单连接时磁盘上会同时存在 `.part` 和 `.part0…`，
+/// 加在一起就会超过文件总大小，下次启动被判成「断点数据坏了」直接清空重下 ——
+/// 这正是「下到 99% 又从头开始」的一半原因。有分片就只认分片。
 fn part_bytes(dir: &PathBuf, target: &str) -> u64 {
     let prefix = format!("{}.part", target);
-    let mut sum = 0u64;
+    let mut single = 0u64;
+    let mut seg = 0u64;
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with(&prefix) && !name.ends_with(".meta") {
-            sum += e.metadata().map(|m| m.len()).unwrap_or(0);
+        if !name.starts_with(&prefix) || name.ends_with(".meta") {
+            continue;
+        }
+        let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+        let tail = &name[prefix.len()..];
+        if tail.is_empty() {
+            single = len;
+        } else if tail.chars().all(|c| c.is_ascii_digit()) {
+            seg += len;
         }
     }
-    sum
+    if seg > 0 {
+        seg
+    } else {
+        single
+    }
 }
 
 /// 丢掉一个文件的全部断点（换成新版本、或断点数据已经不可用时）
@@ -1416,7 +1439,12 @@ fn download_segmented(
 
                 let resp = match resp {
                     Ok(r) => r,
-                    Err(ureq::Error::Status(416, _)) => return,
+                    // 416 = 我要的区间服务器认为不存在（文件比预想的小）：
+                    // 继续重试只会无限循环，直接标坏，让上层给出明确错误
+                    Err(ureq::Error::Status(416, _)) => {
+                        broken2.store(true, Ordering::SeqCst);
+                        return;
+                    }
                     Err(ureq::Error::Status(code, _)) if route_dead(code) => {
                         // 线路自己挂了（504 等）：拉黑，换下一条；连续三条都这样就直接收工
                         if let Some((rname, _)) = routes2.get(route % routes2.len().max(1)) {
@@ -1516,9 +1544,11 @@ fn download_segmented(
                 if clean {
                     return;
                 }
-                // 主动重启不算失败：不清零次数、不长退避，歇一下立刻从断点重连
+                // 主动重启不算失败：不清零次数、不长退避，歇一下立刻从断点重连。
+                // 注意这里**不换线路**——「重启提速」的本意是同一地址重新握手，
+                // 落到更快的 CDN 节点；以前顺手 route += 1，8 个分片各换一条，
+                // 一次提速就把整条线路池搅一遍，用户看到的就是「疯狂换线路」。
                 if restarted {
-                    route += 1;
                     std::thread::sleep(Duration::from_millis(120));
                     continue;
                 }
@@ -1555,12 +1585,14 @@ fn download_segmented(
     let mut boost_cnt: u32 = 0; // 自动重启用掉几次
     let mut last_boost = Instant::now() - Duration::from_secs(120); // 首次不冷却
     let mut boost_at: Option<Instant> = None;
-    let mut kick_at: Option<Instant> = None;
-    // 自动重启：冷却 25 秒、全程最多 5 次，避免来回折腾
-    const BOOST_COOLDOWN: u64 = 25;
-    const BOOST_MAX: u32 = 5;
+    // 自动重启：冷却 40 秒、全程最多 3 次。以前是 25 秒 / 5 次，
+    // 一次大文件能被重启五轮，每轮 8 条连接全部重来，反而更慢。
+    const BOOST_COOLDOWN: u64 = 40;
+    const BOOST_MAX: u32 = 3;
     // 剩余量少于这个就别重启了，快下完时重启反而更慢
     const BOOST_MIN_REMAIN: u64 = 8 * 1024 * 1024;
+    // 真正换过线路（不是单纯重连）的时刻，用来决定状态列显示「换线路中」
+    let mut switch_at: Option<Instant> = None;
 
     // 等待期间持续刷新进度，同时盯着各段速度
     loop {
@@ -1597,8 +1629,10 @@ fn download_segmented(
                 let Some(r) = rates[i] else { continue };
                 let remain = seg_len[i] - now[i];
                 let slow_vs_peers = n >= 2 && r * 3.0 < sum / n as f64;
-                // 只剩最后一段时没有同伴可比，速度低得离谱也换一次试试
-                let last_one = n == 1 && r < 300_000.0;
+                // 只剩最后一段时没有同伴可比：门槛要卡得比 300KB/s 低得多，
+                // 且剩余量还够大。以前最后一个分片 250KB/s 也被反复踢，
+                // 明明在往前走却永远看不到 100%。
+                let last_one = n == 1 && r < 80_000.0 && remain > 1024 * 1024;
                 if (slow_vs_peers || last_one)
                     && remain > 256 * 1024
                     && kick_cnt[i].load(Ordering::SeqCst) < 3
@@ -1609,7 +1643,7 @@ fn download_segmented(
                 }
             }
             if kicked_now {
-                kick_at = Some(Instant::now());
+                switch_at = Some(Instant::now());
             }
 
             // ---- 整体速度掉下来了 → 全体重连（自动版「暂停→继续」）
@@ -1645,14 +1679,13 @@ fn download_segmented(
                 boost.fetch_add(1, Ordering::SeqCst);
             }
 
-            // 状态列提示：重启后 8 秒内说「正在重启提速」，其余时间说「换线路」
+            // 状态列提示：重启后 8 秒内说「正在重启提速」，其余时间说「换线路」。
+            // 「换线路」只在真的换过（kicked_now / switch_at 6 秒内）时说，
+            // 别把「速度暂时低了点」也写成换线路，那会让人以为程序在乱换。
             let mut note = String::new();
             if boost_at.map(|t| t.elapsed().as_secs() < 8).unwrap_or(false) {
                 note = NOTE_BOOST.to_string();
-            } else if kicked_now
-                || kick_at.map(|t| t.elapsed().as_secs() < 6).unwrap_or(false)
-                || (n >= 2 && best_rate > 0.0 && sum < best_rate * 0.6)
-            {
+            } else if switch_at.map(|t| t.elapsed().as_secs() < 6).unwrap_or(false) {
                 note = NOTE_SWITCH.to_string();
             }
             set_prog(prog, idx, |p| p.note = note);
@@ -1764,6 +1797,31 @@ fn download_one(
     }
     // 2) 断点比目标文件还大 → 数据坏了，重来
     let mut have0 = part_bytes(&dir, &row.target);
+    // 老版本从分片退回单连接时，会在磁盘上留下 `.part` 和 `.part0…` 两份。
+    // 分片那份才是真进度，把单连接那份清掉，免得两边都写、越算越乱。
+    {
+        let prefix = format!("{}.part", row.target);
+        let mut has_seg = false;
+        let mut has_single = false;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with(&prefix) || name.ends_with(".meta") {
+                    continue;
+                }
+                let tail = &name[prefix.len()..];
+                if tail.is_empty() {
+                    has_single = true;
+                } else if tail.chars().all(|c| c.is_ascii_digit()) {
+                    has_seg = true;
+                }
+            }
+        }
+        if has_seg && has_single {
+            let _ = std::fs::remove_file(&part);
+            have0 = part_bytes(&dir, &row.target);
+        }
+    }
     if row.size > 0 && have0 > row.size {
         clear_parts(&dir, &row.target);
         have0 = 0;
@@ -1839,50 +1897,87 @@ fn download_one(
         let full = format!("{}{}", prefix, row.url);
         let ag = dl_agent();
 
-        // 大文件先走多连接分片；不支持或失败时自动退回单连接。
-        // 只在最靠前的那条线路上分片——分片失败通常是线路/协议问题，
-        // 换条线路重新切 8 段只是把同一轮失败再演一遍，单连接试更快。
-        if row.size >= 2 * 1024 * 1024 && ri == 0 {
-            match download_segmented(
-                &row.url,
-                &live,
-                ri,
-                &dir,
-                &row.target,
-                row.size,
-                prog,
-                idx,
-                cancel,
-                dead_routes,
-            ) {
-                Ok(_) => {
-                    if dest.exists() {
-                        let _ = std::fs::remove_file(&dest);
+        // 大文件先走多连接分片。
+        //
+        // 这里最关键的一条：**只要磁盘上有断点，就绝不退回单连接**。
+        // 单连接是从 `<文件>.part` 的 0 字节开始写的，而分片进度在 `.part0…` 里，
+        // 一旦退回去，进度条就会从 99% 掉到 1%，而且两份数据还会被加在一起，
+        // 下次启动被判成「断点比文件还大」直接清空 —— 用户看到的就是「永远下不完」。
+        // 所以分片失败时先换条线路再来一轮分片（断点原样保留），实在不行就留着断点报错。
+        if row.size >= 2 * 1024 * 1024 && (ri == 0 || part_bytes(&dir, &row.target) > 0) {
+            let mut seg_route = ri;
+            let mut seg_try = 0u32;
+            loop {
+                seg_try += 1;
+                match download_segmented(
+                    &row.url,
+                    &live,
+                    seg_route,
+                    &dir,
+                    &row.target,
+                    row.size,
+                    prog,
+                    idx,
+                    cancel,
+                    dead_routes,
+                ) {
+                    Ok(_) => {
+                        if dest.exists() {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        let _ = std::fs::rename(dir.join(format!("{}.part", row.target)), &dest);
+                        let _ = std::fs::remove_file(&meta);
+                        set_prog(prog, idx, |p| {
+                            p.status = "完成".into();
+                            p.received = row.size;
+                            p.total = row.size;
+                            p.speed = 0.0;
+                            p.error.clear();
+                            p.note.clear();
+                        });
+                        return;
                     }
-                    let _ = std::fs::rename(dir.join(format!("{}.part", row.target)), &dest);
-                    let _ = std::fs::remove_file(&meta);
-                    set_prog(prog, idx, |p| {
-                        p.status = "完成".into();
-                        p.received = row.size;
-                        p.total = row.size;
-                        p.speed = 0.0;
-                        p.error.clear();
-                        p.note.clear();
-                    });
-                    return;
-                }
-                Err(e) if e == "CANCELLED" => {
-                    set_prog(prog, idx, |p| p.status = "已取消".into());
-                    return;
-                }
-                Err(e) => {
-                    if e == "ROUTES_DEAD" {
-                        // 分片阶段连撞三条死线路，剩下的没必要再一条条等超时了
-                        route_err = format!("HTTP 504：{}", http_hint(504));
-                    } else if e != "RANGE_SKIP" && e != "RANGE_UNSUPPORTED" {
-                        route_err = e;
+                    Err(e) if e == "CANCELLED" => {
+                        set_prog(prog, idx, |p| p.status = "已取消".into());
+                        return;
                     }
-                    // 继续往下走单连接流程
+                    Err(e) => {
+                        let have = part_bytes(&dir, &row.target);
+                        if e == "ROUTES_DEAD" {
+                            route_err = format!("HTTP 504：{}", http_hint(504));
+                        } else if e != "RANGE_SKIP" && e != "RANGE_UNSUPPORTED" {
+                            route_err = e.clone();
+                        }
+                        // 服务器不吃 Range / 文件太小：分片本来就该跳过，走单连接
+                        if e == "RANGE_SKIP" || e == "RANGE_UNSUPPORTED" {
+                            if have > 0 {
+                                clear_parts(&dir, &row.target);
+                            }
+                            break;
+                        }
+                        // 一个字节都没下到 → 没必要再切一次，单连接试一下更快
+                        if have == 0 {
+                            break;
+                        }
+                        // 有断点：换条线路再来一轮分片（最多三轮）
+                        if seg_try >= 3 {
+                            set_prog(prog, idx, |p| {
+                                p.status = "失败".into();
+                                p.error = format!(
+                                    "{}（断点已保留 {}，再点一次「开始下载」从断点接着下）",
+                                    route_err,
+                                    fmt_size(have)
+                                );
+                                p.received = have;
+                                p.total = row.size;
+                                p.speed = 0.0;
+                                p.note.clear();
+                            });
+                            return;
+                        }
+                        seg_route = (seg_route + 1) % live.len().max(1);
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
                 }
             }
         }
@@ -2160,6 +2255,242 @@ fn spawn_download(
 
 // ---------------------------------------------------------------- 界面
 
+// ---------------------------------------------------------------- 设置持久化
+
+const SETTINGS_FILE: &str = "settings.json";
+
+/// 上次关窗口时的样子。用户拖过位置、拉过窗口大小，下次打开就应该是这样，
+/// 而不是每次都回到 1150×800 居中——那是「记不住事」的典型表现。
+#[derive(Clone)]
+struct Settings {
+    outdir: String,
+    repos: String,
+    latest_only: bool,
+    include_pre: bool,
+    win_w: f32,
+    win_h: f32,
+    win_x: Option<f32>,
+    win_y: Option<f32>,
+    win_max: bool,
+    /// 列宽：文件名是弹性列，这里只记平台 / 大小 / 状态三列
+    col_plat: f32,
+    col_size: f32,
+    col_stat: f32,
+    /// 折叠起来的仓库组
+    collapsed: Vec<String>,
+    /// 每个仓库当前看的是哪个版本
+    tags: Vec<(String, String)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            outdir: String::new(),
+            repos: String::new(),
+            latest_only: true,
+            include_pre: true,
+            win_w: 1150.0,
+            win_h: 800.0,
+            win_x: None,
+            win_y: None,
+            win_max: false,
+            col_plat: 108.0,
+            col_size: 96.0,
+            col_stat: 272.0,
+            collapsed: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn path() -> Option<PathBuf> {
+        state_dir().map(|d| d.join(SETTINGS_FILE))
+    }
+
+    fn load() -> Self {
+        let mut s = Settings::default();
+        let Some(p) = Self::path() else { return s };
+        let Ok(txt) = std::fs::read_to_string(p) else { return s };
+        let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+            return s;
+        };
+        if let Some(x) = v["outdir"].as_str() {
+            if !x.trim().is_empty() {
+                s.outdir = x.to_string();
+            }
+        }
+        if let Some(x) = v["repos"].as_str() {
+            s.repos = x.to_string();
+        }
+        if let Some(b) = v["latest_only"].as_bool() {
+            s.latest_only = b;
+        }
+        if let Some(b) = v["include_pre"].as_bool() {
+            s.include_pre = b;
+        }
+        let num = |k: &str, d: f32| v[k].as_f64().map(|x| x as f32).unwrap_or(d);
+        s.win_w = num("win_w", s.win_w).clamp(720.0, 12000.0);
+        s.win_h = num("win_h", s.win_h).clamp(520.0, 12000.0);
+        s.win_x = v["win_x"].as_f64().map(|x| x as f32);
+        s.win_y = v["win_y"].as_f64().map(|x| x as f32);
+        s.win_max = v["win_max"].as_bool().unwrap_or(false);
+        s.col_plat = num("col_plat", s.col_plat).clamp(72.0, 320.0);
+        s.col_size = num("col_size", s.col_size).clamp(64.0, 260.0);
+        s.col_stat = num("col_stat", s.col_stat).clamp(140.0, 640.0);
+        if let Some(a) = v["collapsed"].as_array() {
+            s.collapsed = a
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+        }
+        if let Some(a) = v["tags"].as_array() {
+            for it in a {
+                if let (Some(r), Some(t)) = (it["repo"].as_str(), it["tag"].as_str()) {
+                    s.tags.push((r.to_string(), t.to_string()));
+                }
+            }
+        }
+        s
+    }
+
+    /// 先写临时文件再改名：中途断电/被杀也不会留下半个 JSON 让下次启动读不出来
+    fn save(&self) {
+        let Some(p) = Self::path() else { return };
+        let tags: Vec<Value> = self
+            .tags
+            .iter()
+            .map(|(r, t)| serde_json::json!({ "repo": r, "tag": t }))
+            .collect();
+        let v = serde_json::json!({
+            "v": 1,
+            "outdir": self.outdir,
+            "repos": self.repos,
+            "latest_only": self.latest_only,
+            "include_pre": self.include_pre,
+            "win_w": self.win_w,
+            "win_h": self.win_h,
+            "win_x": self.win_x,
+            "win_y": self.win_y,
+            "win_max": self.win_max,
+            "col_plat": self.col_plat,
+            "col_size": self.col_size,
+            "col_stat": self.col_stat,
+            "collapsed": self.collapsed,
+            "tags": tags,
+        });
+        let Ok(txt) = serde_json::to_string_pretty(&v) else {
+            return;
+        };
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// 读系统剪贴板里的纯文本。
+///
+/// egui 0.29 只给了「写剪贴板」，没给「读」——而用户对输入框的期待是
+/// 右键就能粘贴路径，不是必须记住 Ctrl+V，所以这里自己接一层系统 API。
+fn clipboard_text() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        const CF_UNICODETEXT: u32 = 13;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if !h.is_null() {
+            let p = GlobalLock(h as _) as *const u16;
+            if !p.is_null() {
+                let mut n = 0usize;
+                // 上限 64K 字符：路径/仓库地址不可能更长，避免异常数据把界面卡住
+                while *p.add(n) != 0 && n < 65535 {
+                    n += 1;
+                }
+                let slice = std::slice::from_raw_parts(p, n);
+                out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(h as _);
+            }
+        }
+        let _ = CloseClipboard();
+        return out.filter(|s| !s.is_empty());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let o = std::process::Command::new("pbpaste").output().ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        return String::from_utf8(o.stdout).ok().filter(|s| !s.is_empty());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        for (cmd, args) in [
+            ("wl-paste", vec!["-n"]),
+            ("xclip", vec!["-o", "-selection", "clipboard"]),
+            ("xsel", vec!["-b"]),
+        ] {
+            if let Ok(o) = std::process::Command::new(cmd).args(&args).output() {
+                if o.status.success() {
+                    if let Ok(s) = String::from_utf8(o.stdout) {
+                        if !s.is_empty() {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 给输入框挂一个右键菜单：粘贴 / 复制全部 / 清空。
+fn input_context_menu(
+    resp: &egui::Response,
+    get: impl Fn() -> String,
+    mut set: impl FnMut(String),
+) {
+    let resp2 = resp.clone();
+    resp.context_menu(|ui| {
+        // 右键时不一定拿到了焦点，先补上，否则粘进去的文本不知道该给谁
+        resp2.request_focus();
+        ui.set_min_width(120.0);
+        if ui.button("粘贴").clicked() {
+            if let Some(t) = clipboard_text() {
+                ui.ctx().input_mut(|i| i.events.push(egui::Event::Paste(t)));
+            }
+            ui.close_menu();
+        }
+        if ui.button("复制全部").clicked() {
+            let t = get();
+            if !t.is_empty() {
+                ui.ctx().copy_text(t);
+            }
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("清空").clicked() {
+            set(String::new());
+            ui.close_menu();
+        }
+        ui.label(
+            egui::RichText::new("Ctrl+V 也能粘贴")
+                .font(pr(11.5))
+                .color(TEXT2),
+        );
+    });
+}
+
 #[derive(Clone, Default)]
 struct DoneInfo {
     ok: usize,
@@ -2223,6 +2554,24 @@ struct App {
     scroll_top: bool,
     demo: bool,
 
+    /// 列宽（平台 / 大小 / 状态；文件名吃掉剩下的宽度）
+    col_plat: f32,
+    col_size: f32,
+    col_stat: f32,
+    /// 折叠起来的仓库组
+    collapsed: std::collections::HashSet<String>,
+    /// 仓库 -> 正在查看的版本（点版本下拉切换）
+    active_tag: std::collections::HashMap<String, String>,
+    /// 设置落盘用：签名没变就不写盘
+    settings_sig: String,
+    settings_dirty_at: Option<Instant>,
+    /// 窗口几何（每帧从系统读，关窗时落盘）
+    geo_w: f32,
+    geo_h: f32,
+    geo_x: Option<f32>,
+    geo_y: Option<f32>,
+    geo_max: bool,
+
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -2253,6 +2602,8 @@ impl App {
             ),
             egui::TextureOptions::NEAREST,
         ));
+        // 上次关窗口时保存的设置：保存目录、窗口几何、列宽、折叠状态
+        let saved = Settings::load();
         let outdir = if let Ok(p) = std::env::var("RO_OUTDIR") {
             // 自测/截图时用指定目录
             p
@@ -2262,6 +2613,9 @@ impl App {
                 .join("release-organizer-demo")
                 .to_string_lossy()
                 .to_string()
+        } else if !saved.outdir.trim().is_empty() {
+            // 用户上次选的目录优先，重启后不要退回默认
+            saved.outdir.clone()
         } else {
             default_outdir()
         };
@@ -2284,12 +2638,16 @@ impl App {
             repos: if demo {
                 "sharkdp/bat\nmicrosoft/PowerToys".to_string()
             } else {
-                String::new()
+                saved.repos.clone()
             },
             token: String::new(),
             outdir,
-            latest_only: true,
-            include_pre: true,
+            latest_only: if std::env::var("RO_ALLVER").is_ok() {
+                false
+            } else {
+                saved.latest_only
+            },
+            include_pre: saved.include_pre,
             rows: Vec::new(),
             errors: Vec::new(),
             scanning: false,
@@ -2334,9 +2692,86 @@ impl App {
             demo_start: demo,
             scroll_top: false,
             demo,
+            col_plat: saved.col_plat,
+            col_size: saved.col_size,
+            col_stat: saved.col_stat,
+            collapsed: saved.collapsed.iter().cloned().collect(),
+            active_tag: saved.tags.iter().cloned().collect(),
+            settings_sig: String::new(),
+            settings_dirty_at: None,
+            geo_w: saved.win_w,
+            geo_h: saved.win_h,
+            geo_x: saved.win_x,
+            geo_y: saved.win_y,
+            geo_max: saved.win_max,
             tx,
             rx,
         }
+    }
+
+    /// 当前该落盘的全部偏好 —— 拼成一个字符串比较，变了才写盘
+    fn settings_now(&self) -> Settings {
+        let mut tags: Vec<(String, String)> = self
+            .active_tag
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        tags.sort();
+        let mut collapsed: Vec<String> = self.collapsed.iter().cloned().collect();
+        collapsed.sort();
+        Settings {
+            outdir: self.outdir.clone(),
+            repos: self.repos.clone(),
+            latest_only: self.latest_only,
+            include_pre: self.include_pre,
+            win_w: self.geo_w,
+            win_h: self.geo_h,
+            win_x: self.geo_x,
+            win_y: self.geo_y,
+            win_max: self.geo_max,
+            col_plat: self.col_plat,
+            col_size: self.col_size,
+            col_stat: self.col_stat,
+            collapsed,
+            tags,
+            ..Settings::default()
+        }
+    }
+
+    /// 有改动就攒一下再写：拖动列宽时每帧都写盘既浪费又伤磁盘
+    fn flush_settings(&mut self, force: bool) {
+        // 演示/截图模式不落盘：它用的是临时目录，写进去会把真实配置带跑偏
+        if self.demo {
+            return;
+        }
+        let st = self.settings_now();
+        let sig = format!(
+            "{}|{}|{}{}|{:.0}/{:.0}/{:.0}|{}|{:?}",
+            st.outdir,
+            st.repos,
+            st.latest_only as u8,
+            st.include_pre as u8,
+            st.col_plat,
+            st.col_size,
+            st.col_stat,
+            st.collapsed.join(","),
+            st.tags
+        );        if sig == self.settings_sig && !force {
+            return;
+        }
+        let wait = self.settings_dirty_at.map(|t| t.elapsed());
+        if !force {
+            match wait {
+                Some(d) if d >= Duration::from_millis(900) => {}
+                _ => {
+                    self.settings_dirty_at.get_or_insert_with(Instant::now);
+                    return;
+                }
+            }
+        }
+        st.save();
+        self.settings_sig = sig;
+        self.settings_dirty_at = None;
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
@@ -2448,9 +2883,10 @@ impl App {
     }
 
     fn start_download(&mut self) {
-        // 选中的文件排到最前面，下载进度就在第一屏，不用滚动去找
+        // 列表按「仓库 → 版本」分组，下载时不再重排：
+        // 以前把选中的行挪到最前面，是为了让进度快照的索引对得上，
+        // 现在进度按文件名（target）匹配，分组结构可以原样保留。
         self.refresh_resume();
-        self.rows.sort_by_key(|r| !r.selected);
         self.scroll_top = true;
         let selected: Vec<Row> = self.rows.iter().filter(|r| r.selected).cloned().collect();
         if selected.is_empty() {
@@ -2528,6 +2964,7 @@ impl App {
                 target: m.target,
                 selected: true,
                 resume: have,
+                rank: 0,
             });
         }
         if rows.is_empty() {
@@ -3181,19 +3618,6 @@ fn field_label_tip(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// 小节标题：珊瑚色像素方块 + 粗体标题
-fn section_title(ui: &mut egui::Ui, text: &str, hint: &str) {
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
-        ui.painter().rect_filled(r, egui::Rounding::same(0.0), CORAL);
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(text).font(px(17.0)).color(INK));
-        if !hint.is_empty() {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(hint).font(pr(13.5)).color(TEXT2));
-        }
-    });
-}
-
 /// 自绘像素复选框（带可点击文字）
 fn check_row(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
     let font = px(15.0);
@@ -3373,13 +3797,14 @@ fn bar(ui: &mut egui::Ui, frac: f32, width: f32, height: f32) {
 }
 
 /// 带墨线边框的输入框容器
-fn input_box(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+fn input_box<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::none()
         .fill(egui::Color32::from_rgb(255, 249, 236))
         .stroke(egui::Stroke::new(2.5, INK))
         .rounding(egui::Rounding::same(0.0))
         .inner_margin(egui::Margin::symmetric(11.0, 8.0))
-        .show(ui, add);
+        .show(ui, add)
+        .inner
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
@@ -3559,6 +3984,52 @@ fn chip(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// 顶栏的 B 站入口：像素风方按钮 + 手绘「小电视」图标。
+///
+/// 不用图片资源：图标就是几条线段加一个圆角矩形，
+/// 缩放到 125% / 150% DPI 都不会糊，也不用为多套尺寸各准备一份 png。
+fn bili_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    let body = egui::Rect::from_min_size(rect.min, rect.size() - egui::vec2(3.0, 3.0));
+    let hot = resp.hovered();
+    let bg = if hot {
+        egui::Color32::from_rgb(251, 114, 153)
+    } else {
+        CREAM
+    };
+    let p = ui.painter();
+    // 硬投影 + 2.5px 墨边，跟顶栏其他按钮一套
+    p.rect_filled(
+        egui::Rect::from_min_size(body.min + egui::vec2(3.0, 3.0), body.size()),
+        egui::Rounding::same(0.0),
+        INK,
+    );
+    p.rect(
+        body,
+        egui::Rounding::same(0.0),
+        bg,
+        egui::Stroke::new(2.5, INK),
+    );
+    // 图标线条：悬停时反白，在粉色底上更清楚
+    let line = if hot { egui::Color32::WHITE } else { INK };
+    let st = egui::Stroke::new(2.0, line);
+    let c = body.center() + egui::vec2(0.0, 0.5);
+    // 两根天线
+    p.line_segment([c + egui::vec2(-6.5, -9.0), c + egui::vec2(-3.5, -5.6)], st);
+    p.line_segment([c + egui::vec2(6.5, -9.0), c + egui::vec2(3.5, -5.6)], st);
+    // 电视外框
+    let tv = egui::Rect::from_center_size(c + egui::vec2(0.0, 1.6), egui::vec2(17.0, 11.5));
+    p.rect(tv, egui::Rounding::same(3.0), bg, egui::Stroke::new(2.0, line));
+    // 两只「眼睛」
+    p.line_segment([c + egui::vec2(-4.0, 0.2), c + egui::vec2(-4.0, 2.6)], st);
+    p.line_segment([c + egui::vec2(4.0, 0.2), c + egui::vec2(4.0, 2.6)], st);
+
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text("作者 B 站主页（点开新窗口）")
 }
 
 impl App {
@@ -3931,9 +4402,632 @@ impl App {
     }
 }
 
+/// 可拖拽的列分隔条：返回这一帧水平拖动的像素（0 = 没在拖）
+fn col_splitter(ui: &mut egui::Ui, h: f32) -> f32 {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(7.0, h), egui::Sense::drag());
+    let hov = resp.hovered() || resp.dragged();
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [
+            egui::pos2(x, rect.top() + 5.0),
+            egui::pos2(x, rect.bottom() - 5.0),
+        ],
+        egui::Stroke::new(
+            if hov { 2.0 } else { 1.0 },
+            if hov {
+                CORAL
+            } else {
+                egui::Color32::from_rgb(220, 205, 182)
+            },
+        ),
+    );
+    if resp.dragged() {
+        resp.drag_delta().x
+    } else {
+        0.0
+    }
+}
+
+/// 固定宽度的单元格。
+///
+/// 必须 `set_min_size`：`allocate_ui_with_layout` 默认会「收缩到内容大小」，
+/// 表头文字短，列宽就被压成文字的宽度，几列挤成一堆 —— 这是第一版截图里
+/// 「文件名 平台 大小 状态」全糊在左边的原因。行内单元格同理，短文件名会错位。
+fn cell(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(w, h));
+            add(ui);
+        },
+    );
+}
+
+/// 表头单元格
+fn head_cell(ui: &mut egui::Ui, w: f32, h: f32, text: &str) {
+    cell(ui, w, h, |ui| {
+        ui.label(egui::RichText::new(text).font(px(12.5)).color(TEXT2));
+    });
+}
+
+/// 状态列：下载进度 / 合并 / 完成 / 失败 / 可续传
+fn status_cell(ui: &mut egui::Ui, row: &Row, p: Option<&FileProg>) {
+    match p {
+        Some(p) => match p.status.as_str() {
+            "下载中" => {
+                let frac = if p.total > 0 {
+                    p.received as f32 / p.total as f32
+                } else {
+                    0.0
+                };
+                bar(ui, frac, 90.0, 14.0);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("{:.0}%", frac * 100.0))
+                        .font(px(13.0))
+                        .color(INK),
+                );
+                let boosting = p.note == NOTE_BOOST;
+                let switching = p.note == NOTE_SWITCH;
+                let slow = boosting || switching || p.speed < 1024.0;
+                let txt = if boosting {
+                    "重启提速中…".to_string()
+                } else if switching {
+                    "换线路中…".to_string()
+                } else if slow {
+                    "连接中…".to_string()
+                } else {
+                    fmt_speed(p.speed)
+                };
+                ui.add_space(4.0);
+                let lb = ui.label(
+                    egui::RichText::new(txt)
+                        .font(pr(12.0))
+                        .color(if slow { CORAL } else { TEXT2 }),
+                );
+                if slow {
+                    lb.on_hover_text(if boosting {
+                        NOTE_BOOST_TIP
+                    } else {
+                        NOTE_RECONNECT
+                    });
+                }
+            }
+            "合并中" => pill(
+                ui,
+                "合并中…",
+                egui::Color32::from_rgb(122, 76, 12),
+                SUN,
+            ),
+            "重试中" => pill(
+                ui,
+                "自动重试中…",
+                egui::Color32::from_rgb(120, 40, 20),
+                egui::Color32::from_rgb(255, 214, 194),
+            ),
+            "完成" => pill(
+                ui,
+                "已完成",
+                egui::Color32::from_rgb(8, 116, 88),
+                egui::Color32::from_rgb(206, 245, 232),
+            ),
+            "失败" => {
+                ui.add(
+                    egui::Label::new(egui::RichText::new("失败").font(px(13.0)).color(ERR_RED))
+                        .truncate(),
+                )
+                .on_hover_text(if p.error.is_empty() {
+                    "下载失败".to_string()
+                } else {
+                    p.error.clone()
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&p.error).font(pr(12.0)).color(ERR_RED),
+                    )
+                    .truncate(),
+                );
+            }
+            other => {
+                ui.label(egui::RichText::new(other).font(pr(13.0)).color(TEXT2));
+            }
+        },
+        None => {
+            if row.resume > 0 {
+                let pct = if row.size > 0 {
+                    row.resume as f32 / row.size as f32
+                } else {
+                    0.0
+                };
+                pill(
+                    ui,
+                    &format!("可续传 {:.0}%", pct * 100.0),
+                    egui::Color32::from_rgb(120, 78, 8),
+                    egui::Color32::from_rgb(255, 236, 190),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("已下 {}", fmt_size(row.resume)))
+                        .font(pr(12.0))
+                        .color(TEXT2),
+                );
+            } else {
+                ui.label(egui::RichText::new("待下载").font(pr(13.0)).color(TEXT2));
+            }
+        }
+    }
+}
+
+impl App {
+    /// 文件列表：按仓库分组、可折叠、可按版本切换、列宽可拖。
+    ///
+    /// 以前是一张扁平表：30 个资源平铺，找某个仓库的文件得靠滚，
+    /// 列宽还是写死的（文件名字段被挤成一小截）。现在按仓库分组，组头能收起，
+    /// 组里能在多个版本之间切换，三根分隔条可以随便拖，拖完记进设置。
+    fn draw_file_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        list_h: f32,
+        snapshot: &Option<Vec<FileProg>>,
+        content_w: f32,
+        do_probe: &mut bool,
+    ) {
+        const STRIPE: egui::Color32 = egui::Color32::from_rgb(253, 247, 234);
+        const GROUP: egui::Color32 = egui::Color32::from_rgb(255, 237, 203);
+        const ROW_H: f32 = 38.0;
+        const HEAD_H: f32 = 28.0;
+        const GRP_H: f32 = 34.0;
+        const CHK_W: f32 = 32.0;
+        const SPLIT: f32 = 7.0;
+
+        pixel_card(ui, egui::vec2(16.0, 12.0), |ui| {
+            ui.set_max_width(content_w - 42.0);
+            ui.set_min_height(list_h - 28.0);
+
+            // ---- 标题 + 批量操作
+            ui.horizontal(|ui| {
+                let (mark, _) =
+                    ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
+                ui.painter().rect_filled(mark, egui::Rounding::same(0.0), CORAL);
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("文件列表").font(px(16.5)).color(INK))
+                    .on_hover_text("按仓库分组，组头可收起；拖动表头分隔条能调列宽");
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "共 {} 个 · 已选 {}",
+                            self.rows.len(),
+                            self.selected_count()
+                        ))
+                        .font(pr(13.0))
+                        .color(TEXT2),
+                    )
+                    .truncate(),
+                );
+                let probing = self.probing;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pixel_button(
+                        ui,
+                        if probing { "测速中…" } else { "重新测速" },
+                        96.0,
+                        28.0,
+                        BtnKind::Ghost,
+                        !self.rows.is_empty() && !probing,
+                    )
+                    .clicked()
+                    {
+                        *do_probe = true;
+                    }
+                    for (label, folder) in [
+                        ("仅安卓", "Android"),
+                        ("仅 Linux", "Linux"),
+                        ("仅 macOS", "macOS"),
+                        ("仅 Windows", "Windows"),
+                    ] {
+                        if pixel_button(ui, label, 0.0, 28.0, BtnKind::Ghost, true).clicked() {
+                            for r in self.rows.iter_mut() {
+                                r.selected = r.folder == folder;
+                            }
+                        }
+                    }
+                    if pixel_button(ui, "全不选", 0.0, 28.0, BtnKind::Ghost, true).clicked() {
+                        for r in self.rows.iter_mut() {
+                            r.selected = false;
+                        }
+                    }
+                    if pixel_button(ui, "全选", 0.0, 28.0, BtnKind::Ghost, true).clicked() {
+                        for r in self.rows.iter_mut() {
+                            r.selected = true;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            if self.rows.is_empty() {
+                let h = (list_h - 110.0).max(120.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(h * 0.30);
+                        ui.label(
+                            egui::RichText::new("还没有扫描结果")
+                                .font(px(19.0))
+                                .color(TEXT2),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "在上面填入仓库地址（如 microsoft/PowerToys），点「扫描 Release」",
+                            )
+                            .font(pr(13.5))
+                            .color(TEXT2),
+                        );
+                    });
+                });
+                return;
+            }
+
+            // ---- 按仓库分组 → 组内按版本再分
+            struct TagView {
+                tag: String,
+                rank: usize,
+                idxs: Vec<usize>,
+            }
+            struct RepoView {
+                repo: String,
+                tags: Vec<TagView>,
+                n: usize,
+            }
+            let mut groups: Vec<RepoView> = Vec::new();
+            for (i, r) in self.rows.iter().enumerate() {
+                let pos = groups.iter().position(|g| g.repo == r.repo);
+                let gi = match pos {
+                    Some(x) => x,
+                    None => {
+                        groups.push(RepoView {
+                            repo: r.repo.clone(),
+                            tags: Vec::new(),
+                            n: 0,
+                        });
+                        groups.len() - 1
+                    }
+                };
+                let g = &mut groups[gi];
+                g.n += 1;
+                match g.tags.iter_mut().find(|t| t.tag == r.tag) {
+                    Some(t) => t.idxs.push(i),
+                    None => g.tags.push(TagView {
+                        tag: r.tag.clone(),
+                        rank: r.rank,
+                        idxs: vec![i],
+                    }),
+                }
+            }
+            for g in groups.iter_mut() {
+                g.tags.sort_by_key(|t| t.rank);
+            }
+
+            // ---- 列宽（文件名吃剩余宽度）
+            let avail = ui.available_width() - 4.0;
+            let plat0 = self.col_plat;
+            let size0 = self.col_size;
+            let mut plat = plat0;
+            let mut size_w = size0;
+            let mut stat = self.col_stat;
+            // 窗口被拖窄时先收状态列，别把文件名挤得看不见
+            let need = CHK_W + SPLIT * 3.0 + plat + size_w + stat;
+            if avail - need < 190.0 {
+                stat = (stat - (190.0 - (avail - need))).max(150.0);
+            }
+            let name_w = (avail - (CHK_W + SPLIT * 3.0 + plat + size_w + stat)).max(150.0);
+
+            // ---- 表头（三根分隔条都能拖）
+            let mut resized = false;
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(CHK_W, HEAD_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |_ui| {},
+                );
+                head_cell(ui, name_w, HEAD_H, "文件名");
+                let d = col_splitter(ui, HEAD_H);
+                if d != 0.0 {
+                    resized = true;
+                    plat = (plat - d).clamp(80.0, 300.0);
+                }
+                head_cell(ui, plat, HEAD_H, "平台");
+                let d = col_splitter(ui, HEAD_H);
+                if d != 0.0 {
+                    resized = true;
+                    let np = (plat + d).clamp(80.0, 300.0);
+                    size_w = (size_w - (np - plat)).clamp(66.0, 240.0);
+                    plat = np;
+                }
+                head_cell(ui, size_w, HEAD_H, "大小");
+                let d = col_splitter(ui, HEAD_H);
+                if d != 0.0 {
+                    resized = true;
+                    let ns = (size_w + d).clamp(66.0, 240.0);
+                    stat = (stat - (ns - size_w)).clamp(150.0, 640.0);
+                    size_w = ns;
+                }
+                head_cell(ui, stat, HEAD_H, "状态 / 进度");
+            });
+
+            // ---- 行：按 target 找进度，不再依赖「选中的排在最前面」
+            let prog_map: std::collections::HashMap<&str, &FileProg> = snapshot
+                .as_ref()
+                .map(|v| v.iter().map(|p| (p.target.as_str(), p)).collect())
+                .unwrap_or_default();
+
+            let body_h = (ui.available_height() - 2.0).max(120.0);
+            let mut area = egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(body_h);
+            if self.scroll_top {
+                self.scroll_top = false;
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| {
+                for g in groups.iter() {
+                    let collapsed = self.collapsed.contains(&g.repo);
+                    let mut cur_tag = self
+                        .active_tag
+                        .get(&g.repo)
+                        .cloned()
+                        .unwrap_or_else(|| g.tags[0].tag.clone());
+                    if !g.tags.iter().any(|t| t.tag == cur_tag) {
+                        cur_tag = g.tags[0].tag.clone();
+                    }
+                    let active = match g.tags.iter().find(|t| t.tag == cur_tag) {
+                        Some(t) => t,
+                        None => &g.tags[0],
+                    };
+                    let gsel = active
+                        .idxs
+                        .iter()
+                        .filter(|&&i| self.rows[i].selected)
+                        .count();
+                    let mut toggle = false;
+
+                    egui::Frame::none()
+                        .fill(GROUP)
+                        .inner_margin(egui::Margin::symmetric(6.0, 0.0))
+                        .show(ui, |ui| {
+                            ui.set_min_height(GRP_H);
+                            ui.horizontal(|ui| {
+                                let arrow = if collapsed { "▸" } else { "▾" };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(arrow).font(px(14.0)).color(INK),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    toggle = true;
+                                }
+                                let nm = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&g.repo)
+                                                .font(egui::FontId::new(
+                                                    14.0,
+                                                    egui::FontFamily::Monospace,
+                                                ))
+                                                .color(INK),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text("点一下收起 / 展开这个仓库");
+                                if nm.clicked() {
+                                    toggle = true;
+                                }
+                                ui.add_space(4.0);
+                                // 只数「当前版本」的文件：组里可能躺着 9 个版本共 186 个，
+                                // 写总数会让人以为下面该有 186 行
+                                ui.label(
+                                    egui::RichText::new(format!("{} 个文件", active.idxs.len()))
+                                        .font(pr(12.0))
+                                        .color(TEXT2),
+                                );
+                                ui.add_space(4.0);
+                                // 当前版本：组头上只标一下「现在看的是哪个」
+                                pill(
+                                    ui,
+                                    &cur_tag,
+                                    egui::Color32::from_rgb(120, 78, 8),
+                                    egui::Color32::from_rgb(255, 246, 214),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if pixel_button(
+                                            ui, "清空", 48.0, 24.0, BtnKind::Ghost, true,
+                                        )
+                                        .clicked()
+                                        {
+                                            for &i in &active.idxs {
+                                                self.rows[i].selected = false;
+                                            }
+                                        }
+                                        if pixel_button(
+                                            ui, "全选", 48.0, 24.0, BtnKind::Ghost, true,
+                                        )
+                                        .clicked()
+                                        {
+                                            for &i in &active.idxs {
+                                                self.rows[i].selected = true;
+                                            }
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "已选 {}/{}",
+                                                gsel,
+                                                active.idxs.len()
+                                            ))
+                                            .font(pr(12.0))
+                                            .color(TEXT2),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    if toggle {
+                        if collapsed {
+                            self.collapsed.remove(&g.repo);
+                        } else {
+                            self.collapsed.insert(g.repo.clone());
+                        }
+                    }
+                    if collapsed {
+                        continue;
+                    }
+
+                    // ---- 版本切换栏：和浏览器扩展一样，一栏小标签，点哪个看哪个。
+                    // 多个版本时平铺会让列表长到没法用，这里只显示选中的那个版本。
+                    if g.tags.len() > 1 {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(255, 249, 238))
+                            .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                            .show(ui, |ui| {
+                                // 用自动换行，不套横向滚动区：嵌套滚动会让外层列表
+                                // 的滚动位置错乱（一层滚一层，用户根本控制不住）
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("版本").font(pr(12.0)).color(TEXT2),
+                                    );
+                                    ui.add_space(2.0);
+                                    for t in g.tags.iter() {
+                                        let on = t.tag == cur_tag;
+                                        if pill_click(ui, &t.tag, TEXT2, PAPER, on).clicked() {
+                                            self.active_tag
+                                                .insert(g.repo.clone(), t.tag.clone());
+                                            cur_tag = t.tag.clone();
+                                        }
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                            });
+                    }
+                    // 点了版本标签就按新版本取行（这一帧立即生效，不用等下一帧）
+                    let active = match g.tags.iter().find(|t| t.tag == cur_tag) {
+                        Some(t) => t,
+                        None => &g.tags[0],
+                    };
+
+                    for (k, &ri) in active.idxs.iter().enumerate() {
+                        let stripe = k % 2 == 1;
+                        egui::Frame::none()
+                            .fill(if stripe {
+                                STRIPE
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .inner_margin(egui::Margin::symmetric(6.0, 0.0))
+                            .show(ui, |ui| {
+                                ui.set_min_height(ROW_H);
+                                ui.horizontal(|ui| {
+                                    let row = &mut self.rows[ri];
+                                    cell(ui, CHK_W, ROW_H, |ui| {
+                                            check_row(ui, &mut row.selected, "");
+                                        },
+                                    );
+                                    cell(ui, name_w, ROW_H, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&row.asset)
+                                                        .font(egui::FontId::new(
+                                                            14.0,
+                                                            egui::FontFamily::Monospace,
+                                                        ))
+                                                        .color(INK),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "保存为：{}\n来源：{}",
+                                                row.target, row.url
+                                            ));
+                                        },
+                                    );
+                                    cell(ui, plat, ROW_H, |ui| {
+                                            platform_badge(ui, &row.folder);
+                                        },
+                                    );
+                                    cell(ui, size_w, ROW_H, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(fmt_size(row.size))
+                                                    .font(egui::FontId::new(
+                                                        13.0,
+                                                        egui::FontFamily::Monospace,
+                                                    ))
+                                                    .color(TEXT2),
+                                            );
+                                        },
+                                    );
+                                    cell(ui, stat, ROW_H, |ui| {
+                                            status_cell(
+                                                ui,
+                                                row,
+                                                prog_map.get(row.target.as_str()).copied(),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                }
+            });
+
+            // 拖过才记；窗口变窄导致的临时收缩不写回设置
+            if resized {
+                self.col_plat = plat;
+                self.col_size = size_w;
+                self.col_stat = stat;
+            }
+        });
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut start_after_probe = false;
+
+        // 窗口几何：拖动/拉伸后记下来，下次按这个位置和大小打开
+        {
+            let (geo, maximized, closing) = ctx.input(|i| {
+                let vp = i.viewport();
+                let size = vp.inner_rect.map(|r| (r.width(), r.height()));
+                let pos = vp.outer_rect.map(|r| (r.min.x, r.min.y));
+                (
+                    size.zip(pos),
+                    vp.maximized.unwrap_or(false),
+                    vp.close_requested(),
+                )
+            });
+            if let Some(((w, h), (x, y))) = geo {
+                self.geo_max = maximized;
+                // 最大化时记的是「最大化后的尺寸」没有意义，仍保留还原后的尺寸
+                if !maximized && w > 200.0 && h > 150.0 {
+                    self.geo_w = w;
+                    self.geo_h = h;
+                    self.geo_x = Some(x);
+                    self.geo_y = Some(y);
+                }
+            }
+            if closing {
+                self.flush_settings(true);
+            }
+        }
 
         if !self.upd_once {
             self.upd_once = true;
@@ -4109,6 +5203,7 @@ impl eframe::App for App {
         let mut do_scan = false;
         let mut do_probe = false;
         let mut do_download = false;
+        let mut do_download_all = false;
         let mut do_cancel = false;
         let mut do_open = false;
         let mut do_resume = false;
@@ -4178,7 +5273,11 @@ impl eframe::App for App {
                                 );
                                 ui.add_space(10.0);
                                 self.gh_update_chip(ui);
-                                ui.add_space(10.0);
+                                ui.add_space(8.0);
+                                if bili_button(ui).clicked() {
+                                    open_url(AUTHOR_BILI);
+                                }
+                                ui.add_space(8.0);
                                 let best = self.best_route();
                                 let (txt, fg, bg) = match &best {
                                     Some(b) => (
@@ -4353,6 +5452,25 @@ impl eframe::App for App {
                                             self.pending_download = true;
                                         } else {
                                             do_download = true;
+                                        }
+                                    }
+                                    ui.add_space(10.0);
+                                    // 一键全部：懒得一个个勾的时候用（含所有版本）
+                                    if pixel_button(
+                                        ui,
+                                        &format!("全部下载（{}）", self.rows.len()),
+                                        0.0,
+                                        48.0,
+                                        BtnKind::Ghost,
+                                        ready,
+                                    )
+                                    .on_hover_text("勾选列表里全部文件并立即开始（含其他版本）")
+                                    .clicked()
+                                    {
+                                        if self.probing {
+                                            self.pending_download = true;
+                                        } else {
+                                            do_download_all = true;
                                         }
                                     }
                                 }
@@ -4551,28 +5669,60 @@ impl eframe::App for App {
 
                 let content_w = ui.available_width();
 
-                // ===== 仓库输入
-                pixel_card(ui, egui::vec2(18.0, 16.0), |ui| {
+                // ===== 仓库输入：地址 + 扫描一行，筛选/Token/保存位置一行
+                // 以前是「标题一行 + 三行输入 + 筛选一行 + 保存一行」，光输入区就吃掉半屏，
+                // 文件列表被挤得只剩几行。这里压成两行，把高度让给列表。
+                pixel_card(ui, egui::vec2(16.0, 12.0), |ui| {
                     ui.set_max_width(content_w - 46.0);
-                    section_title(
-                        ui,
-                        "仓库地址",
-                        "每行一个，支持 owner/repo、GitHub 链接、git@ 形式",
-                    );
-                    ui.add_space(10.0);
-
-                    input_box(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.repos)
-                                .frame(false)
-                                .desired_rows(3)
-                                .desired_width(ui.available_width())
-                                .font(egui::FontId::new(14.0, egui::FontFamily::Monospace))
-                                .hint_text("microsoft/PowerToys\nsharkdp/bat"),
+                    let scan_label = if self.scanning {
+                        "扫描中…"
+                    } else {
+                        "扫描 Release"
+                    };
+                    let btn_w = 146.0;
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(72.0, 42.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("仓库地址").font(px(14.0)).color(TEXT2),
+                                )
+                                .on_hover_text(
+                                    "每行一个，支持 owner/repo、GitHub 链接、git@ 形式",
+                                );
+                            },
                         );
+                        let inp_w = (ui.available_width() - btn_w - 12.0).max(200.0);
+                        let resp = input_box(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.repos)
+                                    .frame(false)
+                                    .desired_rows(2)
+                                    .desired_width(inp_w - 30.0)
+                                    .font(egui::FontId::new(14.0, egui::FontFamily::Monospace))
+                                    .hint_text("microsoft/PowerToys    sharkdp/bat"),
+                            )
+                        });
+                        let cur = self.repos.clone();
+                        input_context_menu(&resp, || cur.clone(), |v| self.repos = v);
+                        ui.add_space(6.0);
+                        if pixel_button(
+                            ui,
+                            scan_label,
+                            btn_w,
+                            42.0,
+                            BtnKind::Primary,
+                            !self.scanning,
+                        )
+                        .clicked()
+                        {
+                            do_scan = true;
+                        }
                     });
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
+
                     ui.horizontal(|ui| {
                         let filters_before = (self.latest_only, self.include_pre);
                         check_row_tip(
@@ -4583,7 +5733,7 @@ impl eframe::App for App {
                             TIP_LATEST.1,
                             &mut hover_tip,
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         check_row_tip(
                             ui,
                             &mut self.include_pre,
@@ -4599,15 +5749,15 @@ impl eframe::App for App {
                         {
                             do_scan = true;
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         let token_label = field_label_tip(ui, "Token");
                         input_box(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.token)
                                     .frame(false)
-                                    .desired_width(170.0)
-                                    .hint_text("可选，私有仓库 / 限流时填"),
-                            );
+                                    .desired_width(126.0)
+                                    .hint_text("可选"),
+                            )
                         });
                         if token_label.hovered() {
                             hover_tip = Some(Tip {
@@ -4617,50 +5767,35 @@ impl eframe::App for App {
                             });
                         }
 
+                        // 右半边：保存位置（记住上次选的目录，右键可粘贴）
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                let label = if self.scanning {
-                                    "扫描中…"
-                                } else {
-                                    "扫描 Release"
-                                };
-                                if pixel_button(
-                                    ui,
-                                    label,
-                                    156.0,
-                                    44.0,
-                                    BtnKind::Primary,
-                                    !self.scanning,
-                                )
-                                .clicked()
+                                if pixel_button(ui, "打开目录", 96.0, 34.0, BtnKind::Ghost, true)
+                                    .clicked()
                                 {
-                                    do_scan = true;
+                                    do_open = true;
                                 }
+                                if pixel_button(ui, "浏览…", 74.0, 34.0, BtnKind::Ghost, true)
+                                    .clicked()
+                                {
+                                    if let Some(dir) = pick_folder() {
+                                        self.outdir = dir;
+                                    }
+                                }
+                                let box_w = (ui.available_width() - 60.0).max(140.0);
+                                let resp = input_box(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.outdir)
+                                            .frame(false)
+                                            .desired_width(box_w - 24.0),
+                                    )
+                                });
+                                let cur = self.outdir.clone();
+                                input_context_menu(&resp, || cur.clone(), |v| self.outdir = v);
+                                field_label(ui, "保存到");
                             },
                         );
-                    });
-
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        field_label(ui, "保存到");
-                        let box_w = (ui.available_width() - 214.0).max(180.0);
-                        input_box(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.outdir)
-                                    .frame(false)
-                                    .desired_width(box_w - 22.0),
-                            );
-                        });
-                        if pixel_button(ui, "浏览…", 92.0, 36.0, BtnKind::Ghost, true).clicked() {
-                            if let Some(dir) = pick_folder() {
-                                self.outdir = dir;
-                            }
-                        }
-                        if pixel_button(ui, "打开目录", 108.0, 36.0, BtnKind::Ghost, true).clicked()
-                        {
-                            do_open = true;
-                        }
                     });
                 });
 
@@ -4777,348 +5912,9 @@ impl eframe::App for App {
                 ui.add_space(14.0);
 
                 // ===== 文件列表
-                let list_h = (ui.available_height() - 6.0).max(200.0);
-                pixel_card(ui, egui::vec2(18.0, 14.0), |ui| {
-                    ui.set_max_width(content_w - 46.0);
-                    ui.set_min_height(list_h - 32.0);
-                    ui.horizontal(|ui| {
-                        let (mark, _) = ui.allocate_exact_size(
-                            egui::vec2(11.0, 11.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(mark, egui::Rounding::same(0.0), CORAL);
-                        ui.add_space(2.0);
-                        ui.label(egui::RichText::new("文件列表").font(px(17.0)).color(INK));
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "共 {} 个 · 已选 {}",
-                                self.rows.len(),
-                                self.selected_count()
-                            ))
-                            .font(pr(13.5))
-                            .color(TEXT2),
-                        );
-                        let probing = self.probing;
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if pixel_button(
-                                    ui,
-                                    if probing { "测速中…" } else { "重新测速" },
-                                    108.0,
-                                    34.0,
-                                    BtnKind::Ghost,
-                                    !self.rows.is_empty() && !probing,
-                                )
-                                .clicked()
-                                {
-                                    do_probe = true;
-                                }
-                                if pixel_button(ui, "仅安卓", 0.0, 34.0, BtnKind::Ghost, true)
-                                    .clicked()
-                                {
-                                    for r in self.rows.iter_mut() {
-                                        r.selected = r.folder == "Android";
-                                    }
-                                }
-                                if pixel_button(ui, "仅 Linux", 0.0, 34.0, BtnKind::Ghost, true)
-                                    .clicked()
-                                {
-                                    for r in self.rows.iter_mut() {
-                                        r.selected = r.folder == "Linux";
-                                    }
-                                }
-                                if pixel_button(ui, "仅 macOS", 0.0, 34.0, BtnKind::Ghost, true)
-                                    .clicked()
-                                {
-                                    for r in self.rows.iter_mut() {
-                                        r.selected = r.folder == "macOS";
-                                    }
-                                }
-                                if pixel_button(ui, "仅 Windows", 0.0, 34.0, BtnKind::Ghost, true)
-                                    .clicked()
-                                {
-                                    for r in self.rows.iter_mut() {
-                                        r.selected = r.folder == "Windows";
-                                    }
-                                }
-                                if pixel_button(ui, "全不选", 0.0, 34.0, BtnKind::Ghost, true)
-                                    .clicked()
-                                {
-                                    for r in self.rows.iter_mut() {
-                                        r.selected = false;
-                                    }
-                                }
-                                if pixel_button(ui, "全选", 0.0, 34.0, BtnKind::Ghost, true)
-                                    .clicked()
-                                {
-                                    for r in self.rows.iter_mut() {
-                                        r.selected = true;
-                                    }
-                                }
-                            },
-                        );
-                    });
-
-                    ui.add_space(12.0);
-
-                        if self.rows.is_empty() {
-                            let h = (list_h - 110.0).max(120.0);
-                            ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.add_space(h * 0.30);
-                                    ui.label(
-                                        egui::RichText::new("还没有扫描结果")
-                                            .font(px(19.0))
-                                            .color(TEXT2),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "在上面填入仓库地址（如 microsoft/PowerToys），点「扫描 Release」",
-                                        )
-                                        .font(pr(13.5))
-                                        .color(TEXT2),
-                                    );
-                                });
-                            });
-                            return;
-                        }
-
-                        let snapshot = self.progress_snapshot();
-                        let mut rows = std::mem::take(&mut self.rows);
-                        let table_h = (list_h - 96.0).max(120.0);
-
-                        use egui_extras::{Column, TableBuilder};
-                        let to_top = self.scroll_top;
-                        self.scroll_top = false;
-                        let mut table = TableBuilder::new(ui)
-                            .striped(true)
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                            )
-                            .resizable(false)
-                            .auto_shrink([false, false])
-                            .min_scrolled_height(table_h)
-                            .max_scroll_height(table_h)
-                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                            .column(Column::exact(34.0))
-                            .column(Column::remainder().at_least(240.0))
-                            .column(Column::exact(106.0))
-                            .column(Column::exact(94.0))
-                            .column(Column::exact(286.0));
-                        if to_top {
-                            table = table.scroll_to_row(0, Some(egui::Align::TOP));
-                        }
-                        table
-                            .header(34.0, |mut h| {
-                                h.col(|_ui| {});
-                                h.col(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("文件名").font(px(13.5)).color(TEXT2),
-                                    );
-                                });
-                                h.col(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("平台").font(px(13.5)).color(TEXT2),
-                                    );
-                                });
-                                h.col(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("大小").font(px(13.5)).color(TEXT2),
-                                    );
-                                });
-                                h.col(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("状态 / 进度")
-                                            .font(px(13.5))
-                                            .color(TEXT2),
-                                    );
-                                });
-                            })
-                            .body(|mut body| {
-                                for (i, row) in rows.iter_mut().enumerate() {
-                                    body.row(44.0, |mut r| {
-                                        r.col(|ui| {
-                                            check_row(ui, &mut row.selected, "");
-                                        });
-                                        r.col(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&row.asset)
-                                                        .font(egui::FontId::new(
-                                                            14.5,
-                                                            egui::FontFamily::Monospace,
-                                                        ))
-                                                        .color(INK),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(format!(
-                                                "保存为：{}\n来源：{}",
-                                                row.target, row.url
-                                            ));
-                                        });
-                                        r.col(|ui| {
-                                            platform_badge(ui, &row.folder);
-                                        });
-                                        r.col(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(fmt_size(row.size))
-                                                    .font(egui::FontId::new(
-                                                        13.5,
-                                                        egui::FontFamily::Monospace,
-                                                    ))
-                                                    .color(TEXT2),
-                                            );
-                                        });
-                                        r.col(|ui| {
-                                            let state = snapshot
-                                                .as_ref()
-                                                .and_then(|s| s.get(i).map(|p| p.clone()));
-                                            match state {
-                                                Some(p) => match p.status.as_str() {
-                                                    "下载中" => {
-                                                        let frac = if p.total > 0 {
-                                                            p.received as f32 / p.total as f32
-                                                        } else {
-                                                            0.0
-                                                        };
-                                                        bar(ui, frac, 96.0, 14.0);
-                                                        ui.add_space(2.0);
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{:.0}%",
-                                                                frac * 100.0
-                                                            ))
-                                                            .font(px(13.5))
-                                                            .color(INK),
-                                                        );
-                                                        // 速度掉到几乎为 0，说明这条连接被限速或挂了，
-                                                        // 程序正在自动换线路/自动重启连接，直接把状态说清楚，
-                                                        // 别让人以为死机
-                                                        let boosting = p.note == NOTE_BOOST;
-                                                        let switching = p.note == NOTE_SWITCH;
-                                                        let slow =
-                                                            boosting || switching || p.speed < 1024.0;
-                                                        let sep = if slow { "  " } else { "" };
-                                                        let txt = if boosting {
-                                                            "重启提速中…".to_string()
-                                                        } else if switching {
-                                                            "换线路中…".to_string()
-                                                        } else if slow {
-                                                            "连接中…".to_string()
-                                                        } else {
-                                                            fmt_speed(p.speed)
-                                                        };
-                                                        let lb = ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{}{}",
-                                                                sep, txt
-                                                            ))
-                                                            .font(pr(12.5))
-                                                            .color(if slow { CORAL } else { TEXT2 }),
-                                                        );
-                                                        if slow {
-                                                            lb.on_hover_text(if boosting {
-                                                                NOTE_BOOST_TIP
-                                                            } else {
-                                                                NOTE_RECONNECT
-                                                            });
-                                                        }
-                                                    }
-                                                    // 分片下完了正在拼成一个文件，几秒钟，说明白点免得以为卡住
-                                                    "合并中" => pill(
-                                                        ui,
-                                                        "合并中…",
-                                                        egui::Color32::from_rgb(122, 76, 12),
-                                                        SUN,
-                                                    ),
-                                                    // 网络类失败后会自动再试一轮，给个明确状态，
-                                                    // 否则用户看到「失败」两个字就会来问
-                                                    "重试中" => pill(
-                                                        ui,
-                                                        "自动重试中…",
-                                                        egui::Color32::from_rgb(120, 40, 20),
-                                                        egui::Color32::from_rgb(255, 214, 194),
-                                                    ),
-                                                    "完成" => pill(
-                                                        ui,
-                                                        "已完成",
-                                                        egui::Color32::from_rgb(8, 116, 88),
-                                                        egui::Color32::from_rgb(
-                                                            206, 245, 232,
-                                                        ),
-                                                    ),
-                                                    "失败" => {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new("失败")
-                                                                    .font(px(13.5))
-                                                                    .color(ERR_RED),
-                                                            )
-                                                            .truncate(),
-                                                        )
-                                                        .on_hover_text(if p.error.is_empty() {
-                                                            "下载失败".to_string()
-                                                        } else {
-                                                            p.error.clone()
-                                                        });
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&p.error)
-                                                                    .font(pr(12.5))
-                                                                    .color(ERR_RED),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    }
-                                                    other => {
-                                                        ui.label(
-                                                            egui::RichText::new(other)
-                                                                .font(pr(13.5))
-                                                                .color(TEXT2),
-                                                        );
-                                                    }
-                                                },
-                                                None => {
-                                                    if row.resume > 0 {
-                                                        let pct = if row.size > 0 {
-                                                            row.resume as f32 / row.size as f32
-                                                        } else {
-                                                            0.0
-                                                        };
-                                                        pill(
-                                                            ui,
-                                                            &format!("可续传 {:.0}%", pct * 100.0),
-                                                            egui::Color32::from_rgb(120, 78, 8),
-                                                            egui::Color32::from_rgb(255, 236, 190),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "已下 {}",
-                                                                fmt_size(row.resume)
-                                                            ))
-                                                            .font(pr(12.5))
-                                                            .color(TEXT2),
-                                                        );
-                                                    } else {
-                                                        ui.label(
-                                                            egui::RichText::new("待下载")
-                                                                .font(pr(13.5))
-                                                                .color(TEXT2),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-
-                        self.rows = rows;
-                    });
+                let list_h = (ui.available_height() - 6.0).max(220.0);
+                let snapshot = self.progress_snapshot();
+                self.draw_file_list(ui, list_h, &snapshot, content_w, &mut do_probe);
             });
 
         if do_scan {
@@ -5126,6 +5922,12 @@ impl eframe::App for App {
         }
         if do_probe {
             self.start_probe(ctx);
+        }
+        if do_download_all {
+            for r in self.rows.iter_mut() {
+                r.selected = true;
+            }
+            do_download = true;
         }
         if do_download {
             self.start_download();
@@ -5194,6 +5996,12 @@ impl eframe::App for App {
             self.tip_wait = None;
             self.tip_pos = None;
         }
+
+        // 偏好（保存目录、列宽、折叠状态…）攒一下再落盘
+        self.flush_settings(false);
+        if self.settings_dirty_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
     }
 }
 
@@ -5222,6 +6030,7 @@ fn bench_download(args: &[String]) {
         target: name,
         selected: true,
         resume: 0,
+        rank: 0,
     };
     let prog = Arc::new(Mutex::new(Vec::new()));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -5325,6 +6134,14 @@ fn main() -> eframe::Result<()> {
         println!("已写入 {}", path.display());
         return Ok(());
     }
+    // 自测入口：读一次剪贴板（验证 Win32 那段 FFI 真的能拿到文本）
+    if args.iter().any(|a| a == "--clip") {
+        let text = clipboard_text().unwrap_or_default();
+        let path = std::env::temp_dir().join("ro-clip.txt");
+        let _ = std::fs::write(&path, &text);
+        println!("clipboard {} 字 → {}", text.chars().count(), path.display());
+        return Ok(());
+    }
     // 自测入口：跑一次「检测更新」，把结果写进临时文件（GUI 子系统没有 stdout）
     if args.iter().any(|a| a == "--check-update") {
         let msg = match fetch_latest_desktop() {
@@ -5369,12 +6186,24 @@ fn main() -> eframe::Result<()> {
         width: 256,
         height: 256,
     };
+    // 窗口大小/位置：上次怎么摆的，这次就怎么开
+    let st = Settings::load();
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size([st.win_w, st.win_h])
+        .with_min_inner_size([960.0, 600.0])
+        .with_icon(icon)
+        .with_title(APP_NAME);
+    if let (Some(x), Some(y)) = (st.win_x, st.win_y) {
+        // 掉到屏幕外（比如外接显示器拔了）就别用这个位置了，免得开出来看不见
+        if x.abs() < 20000.0 && y.abs() < 20000.0 {
+            vp = vp.with_position([x, y]);
+        }
+    }
+    if st.win_max {
+        vp = vp.with_maximized(true);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 800.0])
-            .with_min_inner_size([960.0, 660.0])
-            .with_icon(icon)
-            .with_title(APP_NAME),
+        viewport: vp,
         ..Default::default()
     };
     eframe::run_native(
@@ -5387,6 +6216,36 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用户反馈「99% 又从头下」的根因之一：`.part` 和 `.partN` 同时存在时，
+    /// 旧代码把两份字节数加在一起，超过文件总大小 → 下次启动判定断点损坏 → 清空重下。
+    #[test]
+    fn part_bytes_prefers_segmented() {
+        let dir = std::env::temp_dir().join(format!("ro-partbytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = "demo.zip";
+
+        // 只有单连接断点
+        std::fs::write(dir.join(format!("{}.part", target)), vec![0u8; 300]).unwrap();
+        assert_eq!(part_bytes(&dir, target), 300, "只有 .part 时取它的大小");
+
+        // 同时存在分片断点（老版本退回单连接留下的现场）
+        std::fs::write(dir.join(format!("{}.part0", target)), vec![0u8; 400]).unwrap();
+        std::fs::write(dir.join(format!("{}.part1", target)), vec![0u8; 200]).unwrap();
+        assert_eq!(
+            part_bytes(&dir, target),
+            600,
+            "有分片就只认分片，不能把 .part 也加进去"
+        );
+
+        // 清单文件不算进度
+        std::fs::write(dir.join(format!("{}.part.meta", target)), "v=1\n").unwrap();
+        assert_eq!(part_bytes(&dir, target), 600, "meta 不是数据");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     /// 用户报的现场：qianyiai/KuroCat v5.1.3 的 10 个资源
     #[test]

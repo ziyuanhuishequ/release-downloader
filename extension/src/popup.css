@@ -58,6 +58,32 @@ body {
 .hide { display: none !important; }
 .ico:hover { background: #fff; }
 
+/* 头部 B 站图标：跟「设置」按钮同高，只有图标 */
+.bili {
+  width: 28px; height: 26px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 2px solid var(--ink); background: var(--paper); color: var(--ink);
+  text-decoration: none; transition: background .12s, color .12s;
+}
+.bili svg { width: 17px; height: 17px; display: block; }
+.bili:hover { background: #FB7299; color: #fff; }
+
+/* 有新版本时的提示条：只占一行，点了跳官网下载页 */
+.upd {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 12px;
+  background: #FFECBE;
+  border-bottom: 2px solid var(--ink);
+  font-size: 11px; font-weight: 700; color: #965C06;
+}
+.upd .u1 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upd .ub {
+  border: 2px solid var(--ink); background: var(--coral); color: #fff;
+  font-size: 10.5px; font-weight: 800; padding: 1px 7px; cursor: pointer;
+  font-family: inherit; white-space: nowrap;
+}
+.upd .ub:hover { filter: brightness(1.06); }
+
 /* GitHub 国内访问开关 */
 .boost {
   display: flex; align-items: center; gap: 8px;

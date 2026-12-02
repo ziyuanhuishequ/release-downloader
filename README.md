@@ -4,6 +4,8 @@
 
 > **官网**：<https://ziyuanhuishequ.github.io/release-downloader/>
 > 国内可直接打开，桌面版与扩展的安装包也托管在那里，不需要先访问 github.com。
+>
+> **作者主页**：[B 站 @175870152](https://space.bilibili.com/175870152)（软件顶栏、扩展面板、官网导航里都有这个入口）
 
 > ### 浏览器扩展：国内免魔法直连 GitHub，而且下载很快
 >
@@ -25,14 +27,14 @@
 
 | 用途 | 文件 |
 | --- | --- |
-| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.6.9.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.6.9/GitHub-Release-Downloader-Desktop-v1.6.9.exe) |
-| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.6.9-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.6.9/GitHub-Release-Downloader-macOS-v1.6.9-universal.zip) |
-| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.5.1-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.5.1/GitHub-Release-Downloader-Ext-v1.5.1-chrome.zip) |
-| Firefox | [`GitHub-Release-Downloader-Ext-v1.5.1-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.5.1/GitHub-Release-Downloader-Ext-v1.5.1-firefox.zip) |
+| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.7.0.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.0/GitHub-Release-Downloader-Desktop-v1.7.0.exe) |
+| macOS（Intel + Apple 芯片通用，暂时还是 1.6.9） | [`GitHub-Release-Downloader-macOS-v1.6.9-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.6.9/GitHub-Release-Downloader-macOS-v1.6.9-universal.zip) |
+| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.6.0-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.6.0/GitHub-Release-Downloader-Ext-v1.6.0-chrome.zip) |
+| Firefox | [`GitHub-Release-Downloader-Ext-v1.6.0-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.6.0/GitHub-Release-Downloader-Ext-v1.6.0-firefox.zip) |
 
-桌面版在 [v1.6.9](https://github.com/ziyuanhuishequ/release-downloader/releases/tag/v1.6.9)（同一个 Release 里还有
-`GitHub-Release-Downloader-Source-v1.6.9.zip` Rust 源码）；浏览器扩展在
-[ext-v1.5.1](https://github.com/ziyuanhuishequ/release-downloader/releases/tag/ext-v1.5.1)，
+桌面版在 [v1.7.0](https://github.com/ziyuanhuishequ/release-downloader/releases/tag/v1.7.0)（同一个 Release 里还有
+`GitHub-Release-Downloader-Source-v1.7.0.zip` Rust 源码）；浏览器扩展在
+[ext-v1.6.0](https://github.com/ziyuanhuishequ/release-downloader/releases/tag/ext-v1.6.0)，
 每个历史版本都单独发一个 Release，方便回退。
 
 **装扩展**：解压到固定目录（别放临时目录，删了扩展就失效）→ `chrome://extensions`
@@ -86,6 +88,10 @@ python tools/update_ext.py --firefox       # 装的是 Firefox 版
   整轮网络类失败会等 2 秒自动重试一次
 - **Token 支持**：未登录 GitHub API 每小时限 60 次，填 Token 可提升额度
 - **完成提醒**：全部下完后弹窗询问是否直接打开保存文件夹
+- **记住你的习惯**：保存目录、窗口大小与位置、列宽、折叠状态、每个仓库看的是哪个版本，
+  关掉再开还是原样；地址框支持右键粘贴
+- **文件列表按仓库分组**：组内用一排版本标签切换（不用把 9 个版本平铺成 186 行），
+  **默认一个都不勾**，要下哪个自己点；懒得挑就按「全部下载」一键全下
 - **检测更新**：顶栏有 GitHub 图标 + 「检测更新」，点一下就知道有没有新版本，有新版本直接跳下载页
 - **像素风界面**：全部控件手绘，无第三方 UI 库皮肤
 - **浏览器扩展版**：不想装软件时，在 Release 页勾选即下（见下方「浏览器扩展」一节）
@@ -110,7 +116,7 @@ python tools/update_ext.py --firefox       # 装的是 Firefox 版
 
 ## 使用
 
-1. 按上面的[下载表](#下载)拿 `GitHub-Release-Downloader-Desktop-v1.6.9.exe`，双击运行，无需安装
+1. 按上面的[下载表](#下载)拿 `GitHub-Release-Downloader-Desktop-v1.7.0.exe`，双击运行，无需安装
 2. 在仓库框里填入 `owner/repo`，多个用换行分隔
 3. 点「扫描 Release」，列表出来后勾选需要的文件
 4. 选好保存目录，点「开始下载」
@@ -143,7 +149,7 @@ Pre-release 过滤、Token 获取方式等细节，界面上把鼠标停在对�
 | --- | --- |
 | ![扩展弹窗](extension/screenshots/popup.png) | ![注入面板](extension/screenshots/content.png) |
 
-安装：下载 `GitHub-Release-Downloader-Ext-v1.5.1-chrome.zip` → 解压到固定目录 →
+安装：下载 `GitHub-Release-Downloader-Ext-v1.6.0-chrome.zip` → 解压到固定目录 →
 打开 `chrome://extensions` → 开启「开发者模式」→「加载已解压的扩展程序」→ 选该目录。
 
 扩展 v1.3.0 起支持多线程分片（同一条最快线路上并发）、实时速度与剩余时间、
@@ -406,8 +412,7 @@ release-organizer.exe --dl http://127.0.0.1:18786/big.bin <大小> <输出目录
 - 字体依赖系统已安装的 MiSans，未安装时观感会变，功能不受影响
 - 下载开始时界面右下角会显示一个约 8 秒自动关闭的推广卡片。不需要的话，注释掉 `main.rs` 里 `draw_promo` 的调用即可
 - 界面上的浮层卡片（推广卡、悬停说明、完成提醒）是手绘控件，不支持键盘 Tab 聚焦
-- <img width="353" height="483" alt="image" src="https://github.com/user-attachments/assets/fe6e9a55-cbc7-438f-a09c-6cfb4637facc" />
-
+- 顶栏那个「小电视」是作者 B 站主页的入口，手绘的矢量图标，不占图片资源，点开走系统默认浏览器
 
 ## 隐私
 

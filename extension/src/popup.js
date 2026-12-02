@@ -483,24 +483,12 @@
     st.release = res.release;
     st.assets = res.release.assets || [];
     await refreshHist();
-    var win = st.assets.some(function (a) { return platformOf(a.name) === 'win'; });
-    var autoWin = win && st.assets.length > 6;
-    var pickedAny = 0;
-    st.assets.forEach(function (a) {
-      // 已经下过的默认不勾：避免每次扫描都把整个版本重下一遍
-      var pick = (autoWin ? platformOf(a.name) === 'win' : true) && !st.hist[a.url];
-      st.picked[a.name] = pick;
-      if (pick) pickedAny++;
-    });
-    // 全都下过（或都被过滤掉）时退一步：全勾上，否则按钮点不动
-    if (!pickedAny) {
-      st.assets.forEach(function (a) {
-        st.picked[a.name] = autoWin ? platformOf(a.name) === 'win' : true;
-      });
-    }
-    st.filter = autoWin ? 'win' : 'all';
+    /* 不预勾任何文件：选哪些交给用户，弹窗只负责列清单。
+     * 想全下就点「全选」，想下单个就点那一行。 */
+    st.picked = {};
+    st.filter = 'all';
     document.querySelectorAll('.tg[data-filter]').forEach(function (b) {
-      b.classList.toggle('on', b.getAttribute('data-filter') === st.filter);
+      b.classList.toggle('on', b.getAttribute('data-filter') === 'all');
     });
     renderBody();
     renderFooter();
@@ -803,6 +791,22 @@
     poll();
     setInterval(poll, 800);
     setInterval(renderRoute, 1500);
+    checkUpd();
+  }
+
+  /* 弹窗顶部的新版提示：后台带 6 小时缓存，这里每次打开问一下就行 */
+  async function checkUpd() {
+    try {
+      var u = await bgSend('check-ext-update', {});
+      if (!u || u.error || !u.hasUpdate) return;
+      var bar = $('updBar');
+      if (!bar) return;
+      $('updTxt').textContent = '有新版本 ' + (u.tag || u.ver) + '（当前 v' + (u.cur || extVersion()) + '）';
+      bar.classList.remove('hide');
+      $('updGo').onclick = function () {
+        bgSend('open-url', { url: u.site || u.url || APP_INFO.repo + '/releases' });
+      };
+    } catch (e) {}
   }
 
   init();

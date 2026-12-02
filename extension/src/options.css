@@ -142,3 +142,16 @@ textarea { width: 100%; font-family: ui-monospace, Menlo, Consolas, monospace; f
 .steps b { color: var(--ink); }
 .steps a { color: #782814; }
 .adv textarea { background: #FBF7EC; font-size: 11.5px; line-height: 1.6; }
+
+/* 作者 B 站入口：页脚一个图标，设置卡片里一行带文字 */
+.bili{
+  width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center;
+  border:2px solid var(--ink);background:var(--paper);color:var(--ink);
+  text-decoration:none;box-shadow:2px 2px 0 var(--ink);
+  transition:transform .12s,box-shadow .12s,background .12s,color .12s;
+}
+.bili svg{width:17px;height:17px;display:block}
+.bili:hover{transform:translate(1px,1px);box-shadow:1px 1px 0 var(--ink);background:#FB7299;color:#fff}
+.bili-inline{white-space:nowrap}
+.bili-inline svg{flex:none;width:18px;height:18px;color:#FB7299}
+.bili-inline:hover svg{color:#C4457A}
