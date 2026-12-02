@@ -1276,6 +1276,8 @@ fn clear_parts(dir: &PathBuf, target: &str) {
             let _ = std::fs::remove_file(e.path());
         }
     }
+    // 合并用的临时文件也一起清掉，别在下载目录里留垃圾
+    let _ = std::fs::remove_file(dir.join(format!(".{}.merging", target)));
 }
 
 /// 启动时扫一遍保存目录，把上次没下完的任务找回来（只走 仓库/平台 两层，够快）
@@ -1696,15 +1698,13 @@ fn download_segmented(
         let _ = h.join();
     }
 
-    let drop_segs = |dir: &PathBuf| {
-        for i in 0..segs {
-            let _ = std::fs::remove_file(dir.join(format!("{}.part{}", target, i)));
-        }
-    };
-
-    // 服务器不吃 Range：分片结构对后续单连接没用，直接清掉重来
+    // 服务器不吃 Range：**断点一个字节都不动**。
+    //
+    // 以前这里直接 drop_segs，于是「暂停一下再继续」经常从 0 开始：一条镜像
+    // 不支持 Range（返回 200 整包）是常见现象，而线路顺序每次启动按测速重排，
+    // 这次排第一的镜像不行、下次排第一的行 —— 用户看到的就是「有时能接着下、
+    // 有时重头下」，毫无规律。现在只把失败原因报上去，由上层换下一条线路继续分片。
     if unsupported.load(Ordering::SeqCst) {
-        drop_segs(dir);
         return Err("RANGE_UNSUPPORTED".to_string());
     }
     // 用户点了停止 / 某个分片彻底失败：分片留在磁盘上，下次接着下
@@ -1738,19 +1738,32 @@ fn download_segmented(
         p.speed = 0.0;
     });
     let part_path = dir.join(format!("{}.part", target));
-    let f = std::fs::File::create(&part_path).map_err(|e| format!("无法写入文件：{}", e))?;
+    // 先写临时文件、整块写完再改名，分片也等改名成功之后才删。
+    //
+    // 以前是「边合并边删分片」：合到第 6 片时用户关掉程序（或崩溃），磁盘上就剩
+    // 半截 .part + 已经被删掉的前 6 片。下次启动只好把前 6 片重下，进度条从
+    // 60% 掉回去 —— 看起来就是「一暂停就从头下」。现在哪怕中途被杀，分片还在，
+    // 下次仍能从断点接着下，只是多一个 .merging 临时文件（启动时会清）。
+    let merge_path = dir.join(format!(".{}.merging", target));
+    let f = std::fs::File::create(&merge_path).map_err(|e| format!("无法写入文件：{}", e))?;
     let mut out = std::io::BufWriter::with_capacity(8 * 1024 * 1024, f);
     for i in 0..segs {
         let seg_path = dir.join(format!("{}.part{}", target, i));
         let mut f = std::fs::File::open(&seg_path).map_err(|e| format!("读取分片失败：{}", e))?;
         std::io::copy(&mut f, &mut out).map_err(|e| format!("合并分片失败：{}", e))?;
         drop(f);
-        let _ = std::fs::remove_file(&seg_path);
     }
     let _ = out.flush();
     let f = out.into_inner().map_err(|e| format!("合并分片失败：{}", e))?;
     let _ = f.set_len(size);
     drop(f);
+    if part_path.exists() {
+        let _ = std::fs::remove_file(&part_path);
+    }
+    std::fs::rename(&merge_path, &part_path).map_err(|e| format!("合并分片失败：{}", e))?;
+    for i in 0..segs {
+        let _ = std::fs::remove_file(dir.join(format!("{}.part{}", target, i)));
+    }
 
     set_prog(prog, idx, |p| {
         p.received = size;
@@ -1948,8 +1961,26 @@ fn download_one(
                         } else if e != "RANGE_SKIP" && e != "RANGE_UNSUPPORTED" {
                             route_err = e.clone();
                         }
-                        // 服务器不吃 Range / 文件太小：分片本来就该跳过，走单连接
-                        if e == "RANGE_SKIP" || e == "RANGE_UNSUPPORTED" {
+                        // 服务器不吃 Range（返回 200 整包）/ 文件太小：都别急着清断点。
+                        if e == "RANGE_UNSUPPORTED" {
+                            route_err = "这条线路不支持断点续传，换一条继续".into();
+                            // 还有别的线路 → 换一条接着分片，断点原样留着。
+                            // 线路顺序每次启动按测速重排，不吃 Range 的镜像排到第一
+                            // 就会把这个文件打回 0 —— 「有时能续、有时重来」的根源。
+                            if have > 0 && seg_try < 3 {
+                                seg_route = (seg_route + 1) % live.len().max(1);
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
+                            // 三轮都撞上不吃 Range 的线路：没得选了，清掉分片退回单连接。
+                            // 分片和单连接的 .part 是两套进度，留着只会互相打架。
+                            if have > 0 {
+                                clear_parts(&dir, &row.target);
+                            }
+                            break;
+                        }
+                        if e == "RANGE_SKIP" {
+                            // 文件小到不该分片：分片残留对后续单连接没用
                             if have > 0 {
                                 clear_parts(&dir, &row.target);
                             }
@@ -2000,6 +2031,13 @@ fn download_one(
                     } else {
                         (0, len)
                     };
+                    // 明明有断点、对面却回 200（不吃 Range）：**不要截断**，换下一条线路。
+                    // 以前这里无条件 start=0 + File::create，等于把断点冲掉从 0 重下，
+                    // 而线路顺序每次启动按测速重排 —— 撞到一条不续传的镜像就「重来一次」。
+                    if existing > 0 && status != 206 && ri + 1 < live.len() {
+                        route_err = "这条线路不支持断点续传，换一条继续".into();
+                        break;
+                    }
                     let opened = if start > 0 {
                         std::fs::OpenOptions::new().append(true).open(&part)
                     } else {
@@ -2082,7 +2120,7 @@ fn download_one(
                         // 以前不分青红皂白重试 3 次，8 条线路就是 24 次 504，用户要白等好几分钟。
                         if code >= 500 && srv_retry < 1 {
                             srv_retry += 1;
-                            std::thread::sleep(Duration::from_millis(700));
+                            std::thread::sleep(Duration::from_millis(500));
                             continue;
                         }
                         // 记进黑名单：本轮任务后面的文件不再浪费时间试它
@@ -6516,5 +6554,265 @@ mod tests {
         assert!(t.starts_with("KuroCat-"), "{}", t);
         let w = build_target_name("qianyiai/KuroCat", "v5.1.3", "KuroCat-v5.1.3-win7-x64-portable.zip", "Windows", "x64");
         assert!(w.contains("Windows"), "{}", w);
+    }
+}
+
+/// 断点续传回归测试（用户反馈：多次暂停/重启，「有些能接着下，有些从头开始」）
+///
+/// 两条真实原因都在这儿复现：
+///   1. 分片下到一半被停：断点必须留在磁盘上，下一次接着下；
+///   2. 换到一条「不吃 Range」的镜像（返回 200 整包）：以前会 drop_segs / 截断，
+///      把断点冲掉从 0 重下。线路顺序每次按测速重排，所以表现成「时好时坏」。
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    struct Srv {
+        base: String,             // 支持 Range 的地址
+        norange: String,          // 同样的文件，但不吃 Range（模拟劣质镜像）
+        served: Arc<AtomicU64>,   // 这一阶段服务器吐出多少字节
+        stop: Arc<AtomicBool>,
+    }
+
+    fn start_server(data: Vec<u8>, throttle_us: u64) -> Srv {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let served = Arc::new(AtomicU64::new(0));
+        let d = Arc::new(data);
+        let stop2 = stop.clone();
+        let sv = served.clone();
+        std::thread::spawn(move || {
+            for c in listener.incoming() {
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut conn) = c else { continue };
+                let d = d.clone();
+                let sv = sv.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let mut req = Vec::new();
+                    loop {
+                        match conn.read(&mut buf) {
+                            Ok(0) => return,
+                            Ok(n) => {
+                                req.extend_from_slice(&buf[..n]);
+                                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    let norange = text.starts_with("GET /norange/");
+                    let len = d.len();
+                    let mut from = 0usize;
+                    let mut to = len; // 开区间
+                    if !norange {
+                        if let Some(line) = text
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        {
+                            if let Some(spec) = line.split('=').nth(1) {
+                                let spec = spec.trim();
+                                let mut it = spec.split('-');
+                                from = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                                if let Some(e) = it.next() {
+                                    let e = e.trim();
+                                    if !e.is_empty() {
+                                        to = e.parse::<usize>().unwrap_or(len - 1) + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if from >= len {
+                        let _ = conn.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    let body = &d[from..to.min(len)];
+                    let head = if norange {
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n", body.len())
+                    } else {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            from,
+                            to.min(len) - 1,
+                            len
+                        )
+                    };
+                    if conn.write_all(head.as_bytes()).is_err() {
+                        return;
+                    }
+                    for chunk in body.chunks(64 * 1024) {
+                        if conn.write_all(chunk).is_err() {
+                            return;
+                        }
+                        sv.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+                        if throttle_us > 0 {
+                            std::thread::sleep(Duration::from_micros(throttle_us));
+                        }
+                    }
+                });
+            }
+        });
+        Srv {
+            base: format!("http://127.0.0.1:{}/file.bin", port),
+            norange: format!("http://127.0.0.1:{}/norange/file.bin", port),
+            served,
+            stop,
+        }
+    }
+
+    fn payload(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    fn row_of(url: &str, size: u64, target: &str) -> Row {
+        Row {
+            repo: "gityuanbao/liuxiaoyan-action".into(),
+            tag: "v58.1".into(),
+            asset: target.into(),
+            folder: "Windows".into(),
+            arch: String::new(),
+            size,
+            url: url.into(),
+            target: target.into(),
+            selected: true,
+            resume: 0,
+            rank: 0,
+        }
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ghdl-resume-{}-{}-{}",
+            tag,
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run_one(row: &Row, outdir: &str, routes: Vec<(String, String)>, cancel: Arc<AtomicBool>, prog: Arc<Mutex<Vec<FileProg>>>) {
+        // 真实流程里这条是 spawn_download 填的，这里手动补上
+        if let Ok(mut v) = prog.lock() {
+            if v.is_empty() {
+                v.push(FileProg {
+                    asset: row.asset.clone(),
+                    folder: row.folder.clone(),
+                    target: row.target.clone(),
+                    status: "排队中".into(),
+                    received: 0,
+                    total: row.size,
+                    speed: 0.0,
+                    error: String::new(),
+                    note: String::new(),
+                });
+            }
+        }
+        let dead = Arc::new(Mutex::new(Vec::new()));
+        download_one(row, outdir, &routes, &prog, &cancel, &dead, 0);
+    }
+
+    /// 停止 → 接着下：断点必须还在，第二轮只补剩下的字节
+    #[test]
+    fn stop_then_resume_keeps_progress() {
+        let size = 4 * 1024 * 1024;
+        let data = payload(size);
+        let srv = start_server(data.clone(), 120_000);
+        let dir = tmpdir("stop");
+        let outdir = dir.to_string_lossy().to_string();
+        let target = "lx-v58.1-Windows.exe";
+        let row = row_of(&srv.base, size as u64, target);
+        let sub = PathBuf::from(&outdir).join("liuxiaoyan-action").join("Windows");
+
+        // 第一轮：下到一半点停止
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prog = Arc::new(Mutex::new(Vec::new()));
+        {
+            let c = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                c.store(true, Ordering::SeqCst);
+            });
+        }
+        run_one(&row, &outdir, vec![("直连".into(), String::new())], cancel.clone(), prog.clone());
+        let have = part_bytes(&sub, target);
+        assert!(have > 0, "停下之后磁盘上应该有断点");
+        assert!(have < size as u64, "不该在第一轮就下完，have={}", have);
+
+        // 第二轮：重新点开始下载，只该补剩下的
+        srv.served.store(0, Ordering::SeqCst);
+        let prog2 = Arc::new(Mutex::new(Vec::new()));
+        run_one(&row, &outdir, vec![("直连".into(), String::new())], Arc::new(AtomicBool::new(false)), prog2.clone());
+
+        let dest = sub.join(target);
+        let got = std::fs::read(&dest).expect("下载完成应该有成品文件");
+        assert_eq!(got.len(), size, "成品大小不对");
+        assert!(got == data, "成品内容和原文件不一致");
+        let served = srv.served.load(Ordering::SeqCst);
+        assert!(
+            served < size as u64,
+            "第二轮应该续传，实际又拉了 {} 字节（整文件 {}），说明断点被冲掉了",
+            served,
+            size
+        );
+        srv.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// 换线路：第一条镜像不吃 Range，也绝不能把断点清掉
+    #[test]
+    fn norange_route_does_not_wipe_progress() {
+        let size = 4 * 1024 * 1024;
+        let data = payload(size);
+        let srv = start_server(data.clone(), 120_000);
+        let dir = tmpdir("norange");
+        let outdir = dir.to_string_lossy().to_string();
+        let target = "lx-v58.1-Windows.exe";
+        let row = row_of(&srv.base, size as u64, target);
+        let sub = PathBuf::from(&outdir).join("liuxiaoyan-action").join("Windows");
+
+        // 先造一个「下到一半」的现场
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let c = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                c.store(true, Ordering::SeqCst);
+            });
+        }
+        run_one(&row, &outdir, vec![("直连".into(), String::new())], cancel.clone(), Arc::new(Mutex::new(Vec::new())));
+        let have = part_bytes(&sub, target);
+        assert!(have > 0 && have < size as u64, "断点没造出来：{}", have);
+
+        // 第二轮：先给一条不吃 Range 的镜像，再给一条正常的
+        srv.served.store(0, Ordering::SeqCst);
+        let routes = vec![
+            ("不吃Range的镜像".to_string(), srv.norange.clone()),
+            ("直连".to_string(), String::new()),
+        ];
+        run_one(&row, &outdir, routes, Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+
+        let dest = sub.join(target);
+        let got = std::fs::read(&dest).expect("换线路后应该能下完");
+        assert!(got == data, "换线路后成品内容不对");
+        let served = srv.served.load(Ordering::SeqCst);
+        assert!(
+            served < size as u64,
+            "换到不吃 Range 的镜像把断点冲掉了：又拉了 {} 字节（整文件 {}）",
+            served,
+            size
+        );
+        srv.stop.store(true, Ordering::SeqCst);
     }
 }

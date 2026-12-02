@@ -25,19 +25,26 @@
 
 ## 下载
 
-**最新版就在同一个 Release（[v1.7.1](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)）里，桌面端和浏览器扩展都有**，
+**最新版就在同一个 Release（[v1.7.2](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)）里，桌面端和浏览器扩展都有**，
 不用在「桌面版」和「扩展版」两个页面之间来回找。
 
 | 用途 | 文件 |
 | --- | --- |
-| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.7.1.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-Desktop-v1.7.1.exe) |
-| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.7.1-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-macOS-v1.7.1-universal.zip) |
-| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip) |
-| Firefox | [`GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.1/GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip) |
+| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.7.2.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-Desktop-v1.7.2.exe) |
+| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.7.2-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-macOS-v1.7.2-universal.zip) |
+| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip) |
+| Firefox | [`GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip) |
 
-同一个 Release 里还有 `GitHub-Release-Downloader-Source-v1.7.1.zip`（Rust 源码）。
+同一个 Release 里还有 `GitHub-Release-Downloader-Source-v1.7.2.zip`（Rust 源码）。
 从 v1.7.1 起不再给扩展单独发版本：**一个最新版 = 桌面端 + 扩展 + 源码**，页面上「Latest」
 那一条点进去四样都能看到。老版本仍然各自独立，方便回退。
+
+> **桌面端 1.7.2 修了什么**：暂停再继续，有时会从 0 重下。原因是有些镜像不吃
+> `Range` 请求（直接返回 `200` 整包），旧代码一遇到就把 `.part` 分片全删了退回单连接；
+> 而线路顺序每次启动按测速重排，所以表现成「时好时坏」。现在换成「断点一个字节都
+> 不动，换条线路接着分片」，合并分片也改成「先写临时文件、整块写完再改名」，
+> 中途关程序也不会把已经下好的分片带走。
+
 
 > **扩展 1.6.2 修了什么**：下载下来的文件名变成一串 UUID、没有后缀
 > （`7250d322-7d4e-4150-b692-c2121e18b8fe`），得自己加 `.zip` / `.exe` 才能用。
