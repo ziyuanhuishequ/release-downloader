@@ -27,21 +27,20 @@
 
 ## 下载
 
-**最新版就在同一个 Release（[v1.9.0](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)）里，桌面端和浏览器扩展都有**，
-不用在「桌面版」和「扩展版」两个页面之间来回找。
+**[下载最新版](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)** · 浏览器扩展 v1.9.1 · 桌面版 v1.9.0
+
+扩展扫描后切换版本无需再次请求列表。遇到限流，可到「设置 → GitHub Token → 查询直连额度」查看剩余额度和重置时间。[查看扩展更新说明](_release_notes_191.md)
 
 | 用途 | 文件 |
 | --- | --- |
 | Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.9.0.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-Desktop-v1.9.0.exe) |
 | macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.9.0-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-macOS-v1.9.0-universal.zip) |
-| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip) |
-| Firefox | [`GitHub-Release-Downloader-Ext-v1.9.0-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-Ext-v1.9.0-firefox.zip) |
+| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.9.1/GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip) |
+| Firefox | [`GitHub-Release-Downloader-Ext-v1.9.1-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.9.1/GitHub-Release-Downloader-Ext-v1.9.1-firefox.zip) |
 
-同一个 Release 里还有 `GitHub-Release-Downloader-Source-v1.9.0.zip`（Rust 源码）。
-从 v1.7.1 起不再给扩展单独发版本：**一个最新版 = 桌面端 + 扩展 + 源码**，页面上「Latest」
-那一条点进去就能看到全部安装包。老版本仍然各自独立，方便回退。
+同一个 Release 提供桌面端、扩展、源码和 SHA-256 校验文件。各端按需更新，版本号可能不同。
 
-### v1.9.0 使用提示
+### 使用提示
 
 - **晚高峰模式**。每天 19:00 至午夜优先完成一个文件，按分时记录选线。扩展可在设置中关闭。
 - **大文件续传**。扩展超过内存分片上限后优先使用浏览器私有文件系统。重启后点「继续」复用完整分片。
@@ -163,7 +162,7 @@ Pre-release 过滤、Token 获取方式等细节，界面上把鼠标停在对�
 | --- | --- |
 | ![扩展弹窗](extension/screenshots/popup.png) | ![注入面板](extension/screenshots/content.png) |
 
-安装：下载 `GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip` → 解压到固定目录 →
+安装：下载 `GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip` → 解压到固定目录 →
 打开 `chrome://extensions` → 开启「开发者模式」→「加载已解压的扩展程序」→ 选该目录。
 
 扩展 v1.3.0 起支持多线程分片（同一条最快线路上并发）、实时速度与剩余时间、

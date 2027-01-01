@@ -35,7 +35,7 @@
 ### Chrome / Edge / Brave / 360 / QQ
 
 1. 从 [Releases](https://github.com/ziyuanhuishequ/release-downloader/releases) 下载最新的
-   `GitHub-Release-Downloader-Ext-vX.Y.Z-chrome.zip`（最新版是 v1.9.0，桌面端和扩展都在同一个
+   `GitHub-Release-Downloader-Ext-vX.Y.Z-chrome.zip`（最新版是 v1.9.1，桌面端和扩展都在同一个
    Release 里，页面上「Latest」点进去就能看到）
 2. 解压到一个**固定位置**（别放临时目录，目录删了扩展就失效）
 3. 打开 `chrome://extensions`（Edge 是 `edge://extensions`），右上角打开「开发者模式」
@@ -46,7 +46,7 @@
 
 ### Firefox
 
-1. 下载 `GitHub-Release-Downloader-Ext-vX.Y.Z-firefox.zip`（最新版 v1.9.0）并解压
+1. 下载 `GitHub-Release-Downloader-Ext-vX.Y.Z-firefox.zip`（最新版 v1.9.1）并解压
 2. 地址栏打开 `about:debugging#/runtime/this-firefox`
 3. 点「临时载入附加组件」，选中解压目录里的 `manifest.json`
 
@@ -128,7 +128,7 @@ Firefox 的临时载入在重启后失效。要长期使用，建议用 Chrome /
 
 | 项 | 说明 |
 | --- | --- |
-| GitHub Token | 匿名接口 60 次/小时，填 Token 提到 5000 次/小时，也能读私有仓库 |
+| GitHub Token | 匿名额度通常按公网 IP 共享，每小时 60 次。个人 Token 通常为每小时 5000 次，权限和额度由 GitHub 决定 |
 | 并发数 | 同时下载几个文件，默认 3 |
 | 归档目录 | 默认 `{repo}/{系统}/`（如 `KuroCat/Windows/`），关掉就平铺在下载目录 |
 | 自动测速 | 关掉后按内置顺序依次尝试 |
@@ -144,7 +144,13 @@ Firefox 的临时载入在重启后失效。要长期使用，建议用 Chrome /
 **提示「文件不存在（404）」**：两条不同线路都返回 404，说明版本号或文件名已失效
 （比如资产被作者重命名过）。回 Release 页刷新一下列表再试。
 
-**「请求太频繁」/ 403**：GitHub 匿名 API 每小时 60 次，去设置里填 Token。
+**等待一小时仍提示请求过多怎么办？**
+
+1. 在「设置 → GitHub Token → 查询直连额度」查看浏览器当前出口的官方 API 余额和本地重置时间。代理、公司或校园网可能共用同一公网 IP，登录 GitHub 网页也不会自动授权扩展。
+2. 403 也可能是仓库权限、组织策略或镜像拒绝访问。镜像的额度和直连额度分开。若 GitHub 限制短时间内的请求频率，请按提示时间重试，即使主额度仍有剩余。
+3. 扫描和网页面板共用 5 分钟缓存，切换版本无需重新扫描。需要立即获取新版时点版本旁的 ↻。限流或网络故障期间，扩展会标明并使用一小时内的旧列表。匿名列表只暂存于内存或浏览器会话，认证列表仅保存在后台内存。
+4. 没有缓存时，点「打开 Release 页面」，展开目标版本的 Assets 后点击文件，或打开右下角面板读取网页中已显示的资源。
+5. 经常用完额度时，可在设置中保存最小权限的 GitHub Token。扩展只把 Token 发送给官方 API。
 
 **下下来的不是文件而是网页**：镜像挂了会返回 HTML 错误页。扩展在下载前会先探一段
 校验内容类型，发现是 HTML 就换线，正常不会把错误页存成文件。遇到就重新下。

@@ -144,11 +144,13 @@
   <section class="card">
     <h2>GitHub Token <span class="opt">可选</span></h2>
     <p class="note">
-      不填也能用，但 GitHub 匿名接口每小时只有 60 次，扫描多了会返回 403。
+      匿名请求通常按公网 IP 共享每小时 60 次额度，代理或同一网络的其他用户也可能消耗额度。镜像报错不代表直连额度不足。
       可按需填写最小权限的 GitHub Token。访问私有仓库时，只为所需仓库授予内容读取权限。
     </p>
     <input type="password" id="token" placeholder="ghp_... 或 github_pat_...（只保存在本机浏览器）" spellcheck="false">
     <p class="note tiny">Token 保存在本地，仅发送给 api.github.com。第三方镜像使用匿名请求。</p>
+    <button id="btnQuota" class="btn small">查询直连额度</button>
+    <p class="note" id="quotaInfo" role="status">仅查询 GitHub 官方 API，使用已保存的设置。</p>
   </section>
 
   <section class="card">

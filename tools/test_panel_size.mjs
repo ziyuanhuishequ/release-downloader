@@ -23,6 +23,8 @@ function row(name, digest, size) {
 }
 
 const HTML = `<!doctype html><html><head><title>Release · qianyiai/KuroCat</title></head><body>
+<a href="/other/demo/releases/download/v5.1.3/other.zip">other.zip</a>
+<a href="/qianyiai/KuroCat/releases/download/v4/previous.zip">previous.zip</a>
 ${row('KuroCat-v5.1.3-linux-amd64.AppImage', 'aea87e3e7ee0cc8deaafcac2ed9d69c0587d41797f441a2f842724a4e1bb47df', '77.8 MB')}
 ${row('KuroCat-v5.1.3-win7-x64-portable.zip', 'af9848cd0d108cd6e97f735f883e0e6c1f9b2b0f7d3f4c4e2d1a6f7a8b9c0d1e', '179 MB')}
 ${row('KuroCat-v5.1.3-android.apk', '87594264793c3a37b8bd1f66a7ad8f6c6fc14f0bc0f6f3c9bd0b2cd0e0db9c6a', '5.17 MB')}
@@ -70,6 +72,7 @@ const sr = w.document.getElementById('ghdl-host').shadowRoot;
 const fab = sr.getElementById('fab');
 if (fab) { fab.dispatchEvent(new w.MouseEvent('click', { bubbles: true })); await tick(200); }
 const text = sr.textContent || '';
+ok('网页兜底只读取当前仓库当前版本', !/previous\.zip|other\.zip/.test(text));
 
 console.log('\n[1] 体积显示（API 限流，走页面兜底）');
 ok('77.8 MB 的 AppImage 显示 77.8 MB', /77\.8 MB/.test(text), text.slice(0, 120));

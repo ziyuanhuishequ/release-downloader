@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const SRC = path.resolve('extension/src');
+const manifest = JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8'));
 const read = (f) => fs.readFileSync(path.join(SRC, f), 'utf8');
 const noop = () => {};
 
@@ -41,7 +42,7 @@ const chromeApi = {
     lastError: null, id: 'selfext',
     onMessage: { addListener: noop }, onInstalled: { addListener: noop },
     onStartup: { addListener: noop }, onSuspend: { addListener: noop },
-    getManifest: () => ({ version: '1.9.0' }),
+    getManifest: () => manifest,
     getURL: (p) => 'chrome-extension://selfext/' + p,
     sendMessage: noop, openOptionsPage: noop, getPlatformInfo: noop
   },
@@ -170,7 +171,7 @@ console.log('\n[6] 源码接线');
   ok('拼 blob 用 mimeOf(job.name)', /new Blob\(blobs,\s*\{\s*type:\s*mimeOf\(job\.name\)/.test(off));
   ok('两处下载都用 pathWithExt', (bg.match(/filename:\s*(dlName|wantName)/g) || []).length === 2,
     JSON.stringify(bg.match(/filename:\s*\w+/g)));
-  ok('清单版本已升到 1.9.0', JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8')).version === '1.9.0');
+  ok('清单与扩展内置版本一致', manifest.version === ctx.APP_INFO.version && ctx.cmpVer(manifest.version, '1.9.1') >= 0);
 }
 
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');

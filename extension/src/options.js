@@ -59,6 +59,7 @@
     $('segMaxMB').value = String(s.segMaxMB || 512);
     $('lowSpeedKB').value = String(s.lowSpeedKB || 40);
     $('token').value = s.token || '';
+    $('quotaInfo').textContent = '仅查询 GitHub 官方 API，使用已保存的设置。';
     $('extraRoutes').value = routesToText(s.extraRoutes);
     if ($('siteCustom')) $('siteCustom').value = s.ghSiteCustom || '';
     updatePreview();
@@ -146,6 +147,21 @@
       el.textContent = '检测失败：' + ((e && e.message) || e);
       el.style.color = '#C63020';
     }
+  }
+
+  async function checkQuota() {
+    var btn = $('btnQuota'), info = $('quotaInfo');
+    btn.disabled = true;
+    info.textContent = '正在查询 GitHub 官方 API…';
+    try {
+      var saved = await getSettings();
+      if ($('token').value.trim() !== (saved.token || '')) {
+        info.textContent = 'Token 有改动，请先保存设置再查询。';
+        return;
+      }
+      var result = await bgSend('check-quota');
+      info.textContent = result.text || result.error || '暂时无法读取额度。';
+    } finally { btn.disabled = false; }
   }
 
   var curVer = (chrome.runtime.getManifest ? chrome.runtime.getManifest().version : APP_INFO.version);
@@ -408,6 +424,7 @@
   (async function init() {
     $('ver').textContent = curVer;
     $('btnCheck').onclick = checkUpdate;
+    $('btnQuota').onclick = checkQuota;
     var s = await getSettings();
     fill(s);
     $('subfolder').addEventListener('change', updatePreview);

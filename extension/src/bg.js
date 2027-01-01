@@ -89,85 +89,205 @@ try {
       next[k] = (raw[k] === undefined || raw[k] === null) ? DEFAULT_SETTINGS[k] : raw[k];
     });
     settingsCache = next;
+    if ((next.token || '') !== accountToken) {
+      accountToken = next.token || '';
+      accountApi = newApiScope();
+    }
   });
 } catch (e) {}
 
 /* ---------------- GitHub API ---------------- */
 
-var API_STAGGER_MS = 350;    // 镜像通道相对直连的阶梯延迟
+var API_STAGGER_MS = 650;
+var RELEASE_TTL = 5 * 60000;
+var RELEASE_STALE = 3600000;
 
-function apiHint(code) {
-  if (code === 404) return '仓库或版本不存在，也可能是私有仓库（可在设置里填 Token）';
-  if (code === 403) return '请求太频繁（匿名每小时 60 次），可在设置里填 GitHub Token 提额';
-  if (code === 401) return 'Token 无效或已过期';
-  if (code >= 500) return 'GitHub 服务端异常，稍后再试';
-  return 'HTTP ' + code;
+// 仅匿名列表可暂存在浏览器会话内。切换 Token 后不能复用旧账号的请求或数据。
+function newApiScope() {
+  return { pages: new Map(), pending: new Map(), metadata: new Map(), limit: null };
+}
+var anonymousApi = newApiScope();
+var accountApi = newApiScope();
+var accountToken = '';
+var mirrorPauses = new Map();
+function apiScope(settings) {
+  var token = (settings && settings.token) || '';
+  if (!token) return anonymousApi;
+  if (token !== accountToken) {
+    accountToken = token;
+    accountApi = newApiScope();
+  }
+  return accountApi;
 }
 
-async function ghFetch(path, settings) {
-  var token = settings && settings.token;
-  var list = token ? API_CHANNELS.slice() : apiOrder();
-  var errs = [];
-  var left = list.length;
-  var done = false;
-
-  function fetchWithTimeout(url, isDirect) {
-    var headers = { 'Accept': 'application/vnd.github+json' };
-    if (isDirect && token) headers.Authorization = 'Bearer ' + token;
-    var c = new AbortController();
-    var t = setTimeout(function () { try { c.abort(); } catch (e) {} }, 11000);
-    return fetch(url, { headers: headers, cache: 'no-store', signal: c.signal })
-      .then(function (r) { clearTimeout(t); return r; }, function (e) { clearTimeout(t); throw e; });
-  }
-
-  return new Promise(function (resolve, reject) {
-    function giveUp() {
-      if (done) return;
-      done = true;
-      // 优先报「通道通了但请求本身报错」的原因，比网络错误更有信息量
-      var best = errs.filter(function (e) { return e.status >= 400 && e.status < 500; })[0] || errs[errs.length - 1] || {};
-      var e2 = new Error(best.msg
-        ? ('GitHub API 连不上：' + best.msg + '（直连和镜像都试过了，可在设置里填 Token 或自建节点）')
-        : 'GitHub API 连不上：直连和镜像都没通');
-      e2.status = best.status || 0;
-      reject(e2);
-    }
-
-    list.forEach(function (ch, i) {
-      // 直连先发，镜像按阶梯延后：直连正常时不会产生多余的镜像请求
-      setTimeout(function () {
-        if (done) return;
-        fetchWithTimeout(ch.base + path, ch.base === API_BASE).then(function (res) {
-          if (done) return;
-          if (res.ok) {
-            return res.json().then(function (data) {
-              if (done) return;
-              done = true;
-              setApiChan(ch.base);
-              resolve(data);
-            }, function () {
-              errs.push({ msg: '返回内容不是 JSON', status: 0 });
-              if (--left <= 0) giveUp();
-            });
-          }
-          // 4xx 说明这条通道是通的，只是这次请求本身有问题，换通道也没用
-          if (res.status >= 400 && res.status < 500) {
-            done = true;
-            var e3 = new Error(apiHint(res.status));
-            e3.status = res.status;
-            reject(e3);
-            return;
-          }
-          errs.push({ msg: apiHint(res.status), status: res.status });
-          if (--left <= 0) giveUp();
-        }, function (err) {
-          if (done) return;
-          errs.push({ msg: (err && err.name === 'AbortError') ? '连接超时' : '网络不可达', status: 0 });
-          if (--left <= 0) giveUp();
-        });
-      }, i * API_STAGGER_MS);
+var apiReady = (async function () {
+  try {
+    var saved = await EXT.storage.session.get(['releasePages', 'apiLimit', 'mirrorPauses']);
+    anonymousApi.limit = saved.apiLimit || null;
+    mirrorPauses = new Map(saved.mirrorPauses || []);
+    (saved.releasePages || []).forEach(function (pair) {
+      if (Date.now() - pair[1].ts < RELEASE_STALE) anonymousApi.pages.set(pair[0], pair[1]);
     });
+  } catch (e) {} // 不支持 session 的浏览器只用内存
+})();
+
+async function saveApiSession(values) {
+  try { await EXT.storage.session.set(values); } catch (e) {}
+}
+
+function localTime(ms) {
+  return new Date(ms).toLocaleTimeString('zh-CN', {hour12:false});
+}
+
+function apiError(msg, status, retryAt) {
+  var err = new Error(msg);
+  err.status = status;
+  err.retryAt = retryAt || 0;
+  return err;
+}
+
+function limitError(limit) {
+  return apiError(limit.reason + '，请在本地时间 ' + localTime(limit.until) + ' 后重试。', limit.status, limit.until);
+}
+
+function activeLimit(scope) {
+  return scope.limit && scope.limit.until > Date.now() ? scope.limit : null;
+}
+
+function recordLimit(scope, limit) {
+  scope.limit = limit;
+  if (scope === anonymousApi) saveApiSession({apiLimit:limit});
+}
+
+// 403 还可能是权限、组织策略或镜像拦截。只有明确的限流信号才进入等待。
+async function checkApiResponse(res, ch, scope) {
+  var direct = ch.base === API_BASE;
+  var status = res.status;
+  var get = function (key) { return res.headers && res.headers.get ? res.headers.get(key) : null; };
+  var exhausted = get('x-ratelimit-remaining') === '0';
+  var retry = get('retry-after');
+  var reset = Number(get('x-ratelimit-reset')) * 1000;
+  var msg = '';
+  if (status === 403 || status === 429) {
+    try { msg = String((await res.json()).message || ''); } catch (e) {}
+  }
+  var throttled = status === 429 || (status === 403 &&
+    (exhausted || retry || /rate.limit|abuse detection|too many requests/i.test(msg)));
+  if (throttled || (res.ok && exhausted)) {
+    var now = Date.now();
+    var wait = retry ? (/^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry)) : 0;
+    var until = Math.max(wait || 0, exhausted && reset || 0);
+    if (!Number.isFinite(until) || until <= now) until = now + 60000;
+    var who = direct ? (scope === anonymousApi ? 'GitHub 匿名出口' : 'GitHub 已登录账号') : '镜像 ' + ch.name;
+    var limit = { until:until + 1000, status:res.ok ? 403 : status, primary:exhausted && !retry,
+      reason:who + (exhausted ? '的 API 额度已用完' : '暂时限制了请求频率') };
+    if (direct) recordLimit(scope, limit);
+    else {
+      mirrorPauses.set(ch.base, limit);
+      saveApiSession({mirrorPauses:Array.from(mirrorPauses)});
+    }
+    if (!res.ok) throw limitError(limit);
+  }
+  if (res.ok) return;
+  if (!direct) throw apiError('镜像 ' + ch.name + ' 返回 HTTP ' + status, status);
+  if (status === 401) throw apiError('GitHub Token 无效或已过期，请在设置中检查。', status);
+  if (status === 403) throw apiError('GitHub 拒绝访问（403），未确认限流。请检查仓库权限、组织策略或网络访问限制。', status);
+  if (status === 404) throw apiError('仓库或版本不存在，或当前账号没有访问权限。', status);
+  throw apiError('GitHub API 返回 HTTP ' + status, status);
+}
+
+function apiHeaders(settings, direct) {
+  var headers = { Accept:'application/vnd.github+json' };
+  if (direct && settings && settings.token) headers.Authorization = 'Bearer ' + settings.token;
+  return headers;
+}
+
+async function ghFetch(path, settings, info) {
+  await apiReady;
+  var scope = apiScope(settings);
+  if (activeLimit(scope)) throw limitError(scope.limit);
+  var token = settings && settings.token;
+  var list = (token ? API_CHANNELS.slice() : apiOrder()).filter(function (ch) {
+    var pause = mirrorPauses.get(ch.base);
+    return !pause || pause.until <= Date.now();
   });
+  // 认证请求先等待官方答复，避免镜像的匿名响应覆盖私有仓库结果。
+  var errors = [], controls = [], stagger;
+  var index = 0, running = 0, done = false;
+  return new Promise(function (resolve, reject) {
+    function finish(err, data) {
+      done = true;
+      clearTimeout(stagger);
+      controls.forEach(function (c) { c.abort(); });
+      if (err) reject(err); else resolve(data);
+    }
+    async function next() {
+      if (done || index >= list.length) return;
+      if (activeLimit(scope)) return finish(limitError(scope.limit));
+      var ch = list[index++];
+      var direct = ch.base === API_BASE;
+      var ctrl = new AbortController();
+      controls.push(ctrl);
+      running++;
+      var timeout = setTimeout(function () { ctrl.abort(); }, token && direct ? 7000 : token ? 5000 : 10000);
+      clearTimeout(stagger);
+      if (index < list.length && !(token && direct)) stagger = setTimeout(next, API_STAGGER_MS);
+      try {
+        var res = await fetch(ch.base + path, {headers:apiHeaders(settings, direct),
+          cache:'no-store', signal:ctrl.signal, redirect:direct ? 'error' : 'follow'});
+        if (done) return;
+        await checkApiResponse(res, ch, scope);
+        var data = await res.json();
+        if (done) return;
+        if (/\/releases\?/.test(path) && !Array.isArray(data)) throw apiError('版本列表格式异常', 0);
+        if (info) info.via = direct ? '' : ch.name;
+        setApiChan(ch.base);
+        finish(null, data);
+      } catch (e) {
+        if (done) return;
+        // 官方的权限和限流结果必须遵守。镜像自身的 403/429 不能代表官方。
+        if (e.status === 404 || (direct && e.status >= 400 && e.status < 500)) return finish(e);
+        if (e.status) errors.push(e);
+        if (index < list.length && running === 1) next();
+        else if (index >= list.length && running === 1) {
+          finish(errors.find(function (x) { return x.retryAt; }) || errors[0] ||
+            apiError('GitHub API 连不上，请检查网络或稍后再试。', 0));
+        }
+      } finally {
+        clearTimeout(timeout);
+        running--;
+      }
+    }
+    next();
+  });
+}
+
+async function checkQuota() {
+  await apiReady;
+  var settings = await getSettings();
+  var scope = apiScope(settings);
+  // /rate_limit 不计入主额度。用户切换网络后可以手动重新确认，二级限流仍需等待。
+  if (activeLimit(scope) && !scope.limit.primary) throw limitError(scope.limit);
+  var ctrl = new AbortController();
+  var timeout = setTimeout(function () { ctrl.abort(); }, 8000);
+  try {
+    // 只在设置页主动点击时查询，绝不将身份信息发往镜像。
+    var res = await fetch(API_BASE + '/rate_limit', {headers:apiHeaders(settings, true),
+      redirect:'error', cache:'no-store', signal:ctrl.signal});
+    await checkApiResponse(res, API_CHANNELS[0], scope);
+    var core = (await res.json()).resources.core;
+    if (!core || !Number.isFinite(core.remaining) || !core.limit || !core.reset) throw new Error();
+    if (core.remaining > 0 && scope.limit && scope.limit.primary) recordLimit(scope, null);
+    if (core.remaining === 0 && core.reset * 1000 > Date.now()) {
+      recordLimit(scope, {status:403, primary:true, until:core.reset * 1000 + 1000,
+        reason:(settings.token ? 'GitHub 已登录账号' : 'GitHub 匿名出口') + '的 API 额度已用完'});
+    }
+    return {text:'GitHub 直连 · ' + (settings.token ? '已认证' : '匿名出口') +
+      ' · 剩余 ' + core.remaining + ' / ' + core.limit + ' · 本地时间 ' + localTime(core.reset * 1000) + ' 重置'};
+  } catch (err) {
+    if (err.status) throw err;
+    throw new Error('无法直连 GitHub 查询额度，请稍后再试。');
+  } finally { clearTimeout(timeout); }
 }
 
 /* 记住上次成功的 API 通道：下次同一条先试，省掉一次失败等待 */
@@ -265,7 +385,10 @@ async function loadUpdate(force) {
   var out = { cur: cur, hasUpdate: false, ts: Date.now(), site: EXT_DL_SITE };
   try {
     var settings = await getSettings();
-    var list = await ghFetch('/repos/' + extRepoPath() + '/releases?per_page=30', settings);
+    var page = await releasePage(extRepoPath(), settings, force, false);
+    var list = page.releases.map(function (r) {
+      return {tag_name:r.tag, prerelease:r.prerelease, assets:r.assets, html_url:r.html, body:r.body};
+    });
     var best = pickExtRelease(list, cur);
     if (best) {
       out.tag = best.tag;
@@ -311,18 +434,60 @@ function normRelease(r, repo) {
   };
 }
 
-async function listReleases(repo, perPage) {
+async function releasePage(clean, settings, force, allowStale) {
+  await apiReady;
+  var scope = apiScope(settings);
+  var key = clean.toLowerCase();
+  var cached = scope.pages.get(key);
+  if (cached && !force && !activeLimit(scope) && Date.now() - cached.ts < RELEASE_TTL) {
+    return Object.assign({}, cached, {notice:'最近 5 分钟的缓存 · 可在扩展弹窗点 ↻ 刷新'});
+  }
+  if (!scope.pending.has(key)) {
+    var request = (async function () {
+      var source = {};
+      var rows = await ghFetch('/repos/' + clean + '/releases?per_page=30', settings, source);
+      var page = {repo:clean, ts:Date.now(), via:source.via || '',
+        releases:rows.filter(function (r) { return !r.draft; }).map(function (r) { return normRelease(r, clean); })};
+      scope.pages.delete(key);
+      scope.pages.set(key, page);
+      if (scope.pages.size > 8) scope.pages.delete(scope.pages.keys().next().value);
+      if (scope === anonymousApi) {
+        // 限制会话缓存的总大小，不挤占下载队列空间。
+        var budget = 320000;
+        var pages = Array.from(scope.pages).reverse().filter(function (pair) {
+          var n = JSON.stringify(pair).length;
+          if (n > budget || Date.now() - pair[1].ts >= RELEASE_STALE) return false;
+          budget -= n;
+          return true;
+        }).reverse();
+        await saveApiSession({releasePages:pages});
+      }
+      return page;
+    })().finally(function () { scope.pending.delete(key); });
+    scope.pending.set(key, request);
+  }
+  try { return await scope.pending.get(key); }
+  catch (e) {
+    if (!allowStale || !cached || !cached.releases.length || Date.now() - cached.ts >= RELEASE_STALE ||
+        !(e.retryAt || e.status === 0 || e.status >= 500)) throw e;
+    return Object.assign({}, cached, {notice:e.message + ' 正在显示 ' + localTime(cached.ts) + ' 的缓存。'});
+  }
+}
+
+async function listReleases(repo, perPage, force) {
   var settings = await getSettings();
   var clean = String(repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '').replace(/\.git$/i, '');
-  if (!/^[^/\s]+\/[^/\s]+$/.test(clean)) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(clean) || clean.split('/').some(function (s) { return /^\.+$/.test(s); })) {
     throw new Error('仓库地址要写成 owner/repo，例如 sharkdp/bat');
   }
-  var arr = await ghFetch('/repos/' + clean + '/releases?per_page=' + (perPage || 20), settings);
-  return {
-    repo: clean,
-    via: apiVia(),
-    releases: (arr || []).filter(function (r) { return !r.draft; }).map(function (r) { return normRelease(r, clean); })
-  };
+  try {
+    var page = await releasePage(clean, settings, force, true);
+  } catch (err) {
+    if (err.retryAt) err.releaseUrl = 'https://github.com/' + clean + '/releases';
+    throw err;
+  }
+  return {repo:page.repo, via:page.via, notice:page.notice || '',
+    releases:page.releases.slice(0, perPage || 30)};
 }
 
 async function listAssets(repo, tag) {
@@ -338,7 +503,7 @@ async function listAssets(repo, tag) {
   } else {
     rel = out.releases.filter(function (r) { return !r.prerelease; })[0] || out.releases[0];
   }
-  return { repo: out.repo, via: apiVia(), release: rel, releases: out.releases.map(function (r) { return { tag: r.tag, name: r.name, prerelease: r.prerelease }; }) };
+  return { repo: out.repo, via: out.via, notice: out.notice, release: rel, releases: out.releases.map(function (r) { return { tag: r.tag, name: r.name, prerelease: r.prerelease }; }) };
 }
 
 /* ---------------- 线路池 + 线路健康度 ---------------- */
@@ -2190,19 +2355,25 @@ function normalizedDigest(value) {
 }
 
 // 直接点击文件、右键菜单和旧队列可能没有经过 Release 列表。
-var metadataRequests = new Map();
-function officialMetadata(path, settings) {
-  var prev = metadataRequests.get(path);
-  if (prev && Date.now() - prev.ts < 60000) return prev.promise;
-  var headers = { Accept: 'application/vnd.github+json' };
-  if (settings.token) headers.Authorization = 'Bearer ' + settings.token;
+async function officialMetadata(path, settings) {
+  await apiReady;
+  var scope = apiScope(settings);
+  var requests = scope.metadata;
+  var prev = requests.get(path);
+  if (prev && Date.now() - prev.ts < RELEASE_TTL) return prev.promise;
+  if (activeLimit(scope)) return null;
   var ctrl = new AbortController();
   var timer = setTimeout(function () { ctrl.abort(); }, 4500);
-  var promise = fetch(API_BASE + path, { headers: headers, signal: ctrl.signal, redirect: 'error' })
-    .then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
-    .finally(function () { clearTimeout(timer); });
-  if (metadataRequests.size >= 32) metadataRequests.delete(metadataRequests.keys().next().value);
-  metadataRequests.set(path, { ts: Date.now(), promise: promise });
+  var promise = fetch(API_BASE + path, {headers:apiHeaders(settings, true), signal:ctrl.signal, redirect:'error'})
+    .then(async function (r) {
+      await checkApiResponse(r, API_CHANNELS[0], scope);
+      return r.json();
+    }).catch(function () {
+      requests.delete(path);
+      return null;
+    }).finally(function () { clearTimeout(timer); });
+  if (requests.size >= 32) requests.delete(requests.keys().next().value);
+  requests.set(path, {ts:Date.now(), promise:promise});
   return promise;
 }
 
@@ -2603,7 +2774,10 @@ function bgDispatch(msg, sender, respond) {
     try {
       switch (msg.type) {
         case 'list-releases':
-          respond(await listReleases(msg.repo, msg.perPage));
+          respond(await listReleases(msg.repo, msg.perPage, !!msg.force));
+          break;
+        case 'check-quota':
+          respond(await checkQuota());
           break;
         case 'list-assets':
           respond(await listAssets(msg.repo, msg.tag));
@@ -2809,7 +2983,7 @@ function bgDispatch(msg, sender, respond) {
           respond({ error: 'unknown message: ' + msg.type });
       }
     } catch (e) {
-      respond({ error: (e && e.message) || String(e) });
+      respond({error:(e && e.message) || String(e), releaseUrl:e && e.releaseUrl});
     }
   })();
   return true;

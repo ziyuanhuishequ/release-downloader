@@ -226,7 +226,8 @@
 
   /* 兜底：直接从页面里扒下载链接（API 不通、私有仓库、限流时用） */
   function assetsFromDom() {
-    var seen = {};
+    var seen = new Set();
+    var tag = state.tag;
     var out = [];
     document.querySelectorAll('a[href*="/releases/download/"]').forEach(function (a) {
       var href = a.getAttribute('href') || '';
@@ -234,8 +235,12 @@
       // 镜像页上链接是镜像域名，统一下载地址回 github.com，否则线路前缀会拼错
       abs = ghCanonical(abs);
       var p = parseAssetUrl(abs);
-      if (!p || seen[p.asset]) return;
-      seen[p.asset] = true;
+      if (!p || !/^https:\/\/github\.com\//i.test(abs) ||
+          (p.owner + '/' + p.repo).toLowerCase() !== state.repo.toLowerCase()) return;
+      // /releases 可能同时展开多个版本，不能把别的版本或仓库的附件混进同一批。
+      if (!tag) tag = p.tag;
+      if (p.tag !== tag || seen.has(p.asset)) return;
+      seen.add(p.asset);
       var box = a.closest('div.Box-row') || a.closest('li') || a.parentElement;
       var hash = ((box && box.textContent) || '').match(/sha256:[a-f0-9]{64}\b/i);
       out.push({ name: p.asset, approximate: true, digest: hash && hash[0], size: parseSizeText(sizeTextOf(box)), url: abs, type: '', downloads: 0 });
@@ -296,21 +301,25 @@
     state.tag = d.tag;
     state.loading = true;
     state.error = '';
+    state.notice = '';
     state.assets = [];
     state.picked = {};
     render();
     var res = await bgSend('list-assets', { repo: state.repo, tag: d.tag || 'latest' });
     if (res && !res.error && res.release) {
+      state.notice = res.notice || '';
       state.tag = res.release.tag;
       state.assets = res.release.assets || [];
     } else {
       // API 不可用就退回页面 DOM
       var dom = assetsFromDom();
       if (dom.length) {
+        state.notice = '已从当前网页读取文件，部分文件可能缺少校验摘要。';
         state.assets = dom;
-        state.tag = d.tag || (ghPath().match(/\/tag\/(.+)$/) || [])[1] || 'latest';
+        state.tag = parseAssetUrl(dom[0].url).tag;
       } else {
         state.error = (res && res.error) || '没找到这个版本的资源';
+        if (res && res.releaseUrl) state.notice = '请先展开目标版本的 Assets，再重新打开下载面板。';
       }
     }
     state.loading = false;
@@ -554,7 +563,7 @@
     if (state.loading) {
       body = '<div class="sk">正在读取这个版本的资源…</div>';
     } else if (state.error) {
-      body = '<div class="msg"><b>' + esc(state.error) + '</b><br>可以点右下角图标重试，或在设置里填 GitHub Token</div>';
+      body = '<div class="msg"><b>' + esc(state.error) + '</b><br>可在扩展设置中查询 GitHub 直连额度。</div>';
     } else if (!state.assets.length) {
       body = '<div class="msg">这个版本没有可下载的资源</div>';
     } else {
@@ -628,6 +637,7 @@
               : '') +
           '</div>' +
           (state.flash ? '<div class="fl' + (state.flashBad ? ' bad' : '') + '">' + esc(state.flash) + '</div>' : '') +
+          (state.notice ? '<div class="fl">' + esc(state.notice) + '</div>' : '') +
           '<div id="qwrap">' + queueHtml() + '</div>' +
           body +
           '<div class="ft">' +
@@ -891,6 +901,7 @@
     sh.innerHTML = '<style>' + CSS + '</style><div id="app"></div>';
     document.documentElement.appendChild(state.host);
     state.assets = [];
+    state.notice = '';
     state.probe = null;
     render();
     ensureUpdate();

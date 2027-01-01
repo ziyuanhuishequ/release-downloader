@@ -10,6 +10,10 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 toml = open(os.path.join(ROOT, "rust", "Cargo.toml"), encoding="utf-8").read()
 VER = re.search(r'^version = "([^"]+)"', toml, re.M).group(1)
+# 桌面版和扩展可独立升级，避免扩展发版时覆盖上一个桌面版的源码包。
+with open(os.path.join(ROOT, "extension", "manifest.json"), encoding="utf-8") as manifest:
+    ext_ver = json.load(manifest)["version"]
+VER = max(VER, ext_ver, key=lambda v: tuple(map(int, v.split("."))))
 PREFIX = f"GitHub-Release-Downloader-Source-v{VER}"
 
 INCLUDE_DIRS = [
@@ -27,6 +31,7 @@ INCLUDE_DIRS = [
 INCLUDE_FILES = [
     "README.md",
     "_release_notes_190.md",
+    "_release_notes_191.md",
     "使用说明.txt",
     "LICENSE",
     ".gitignore",

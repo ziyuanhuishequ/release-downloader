@@ -335,8 +335,8 @@
 
   function renderBody() {
     var html = '<div id="taskWrap"></div>';
-    if (st.via) {
-      html += '<div class="via">直连 GitHub API 不通，已自动经 <b>' + esc(st.via) + '</b> 读取</div>';
+    if (st.via || st.notice) {
+      html += '<div class="via">' + esc([st.via && '来源 ' + st.via, st.notice].filter(Boolean).join(' · ')) + '</div>';
     }
 
     if (st.error) {
@@ -344,10 +344,15 @@
       html += bgDown
         ? '<div id="assetWrap"><div class="msg"><b>' + esc(st.error) + '</b>' +
           '<br><span class="tiny2">这不是仓库名的问题：扩展的后台脚本没跑起来，所以读不了 Release 列表。</span></div></div>'
-        : '<div id="assetWrap"><div class="msg"><b>' + esc(st.error) + '</b>检查仓库地址是否正确；私有仓库需要在设置里填 GitHub Token。' +
-          '<br><span class="tiny2">直连和镜像都试过了。仍然不行的话，多半是仓库名写错或这个仓库确实不存在。</span></div></div>';
+        : '<div id="assetWrap"><div class="msg"><b>' + esc(st.error) + '</b>' +
+          (st.releaseUrl ? '<button class="mini" id="openReleases">打开 Release 页面</button>' +
+            '<br>展开目标版本的 Assets，点文件名或右下角下载面板。<br>' : '') +
+          '<span class="tiny2">在「设置 → GitHub Token」可查询直连额度。</span></div></div>';
       bodyEl.innerHTML = html;
       renderTasks();
+      if ($('openReleases')) $('openReleases').onclick = function () {
+        bgSend('open-url', {url:st.releaseUrl});
+      };
       if (bgDown) showBgBanner();
       return;
     }
@@ -436,19 +441,24 @@
 
   /* ---------- 数据 ---------- */
 
-  async function scan() {
+  async function scan(force) {
+    if (st.busy) return;
     var repo = $('repo').value.trim();
     if (!repo) return;
     st.busy = true;
     $('btnScan').disabled = true;
     $('btnScan').textContent = '…';
     st.error = '';
-    var res = await bgSend('list-releases', { repo: repo });
+    st.via = '';
+    st.notice = '';
+    st.releaseUrl = '';
+    var res = await bgSend('list-releases', { repo:repo, force:force === true });
     st.busy = false;
     $('btnScan').disabled = false;
     $('btnScan').textContent = '扫描';
     if (res.error) {
       st.error = res.error;
+      st.releaseUrl = res.releaseUrl || '';
       st.releases = [];
       st.assets = [];
       $('rel').innerHTML = '';
@@ -459,6 +469,7 @@
     }
     st.repo = res.repo;
     st.via = res.via || '';
+    st.notice = res.notice || '';
     st.releases = res.releases || [];
     if (!st.releases.length) {
       st.error = '这个仓库还没有发布 Release';
@@ -484,17 +495,10 @@
     st.picked = {};
     st.probe = null;
     renderRoute();
-    bodyEl.innerHTML = '<div class="hint">正在读取 ' + esc(r.tag) + ' 的文件列表…</div>';
-    var res = await bgSend('list-assets', { repo: st.repo, tag: r.tag });
-    if (res.error) {
-      st.error = res.error;
-      renderBody();
-      return;
-    }
+    // 第一次扫描已拿到每一版的完整文件列表，切换版本不再请求 GitHub。
     st.error = '';
-    st.via = res.via || st.via;
-    st.release = res.release;
-    st.assets = res.release.assets || [];
+    st.release = r;
+    st.assets = r.assets || [];
     await refreshHist();
     /* 不预勾任何文件：选哪些交给用户，弹窗只负责列清单。
      * 想全下就点「全选」，想下单个就点那一行。 */
@@ -767,7 +771,7 @@
         setTimeout(function () { $('repoCopy').textContent = '复制仓库地址'; }, 1600);
       } catch (e) { window.prompt('请复制仓库地址', url); }
     };
-    $('btnRe').onclick = function () { scan(); };
+    $('btnRe').onclick = function () { scan(true); };
     $('btnGo').onclick = download;
     $('rel').onchange = function () { pickRelease(parseInt($('rel').value, 10) || 0); };
     $('repo').addEventListener('keydown', function (e) { if (e.key === 'Enter') scan(); });
