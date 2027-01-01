@@ -204,5 +204,21 @@ console.log('\n[3] 暂停/继续之后仍能换线');
   ok('内容正确', sameBytes(bytes, buf) === '', sameBytes(bytes, buf));
 }
 
+{
+  const buf = pattern(4 * 1024 * 1024);
+  installFetch(buf, url => url.includes('slow') ? {chunk:4096,delay:50} : {chunk:32768,delay:10});
+  const before = Date.now();
+  const job = send({target:'offscreen', type:'seg-start', id:'busy', size:buf.length,
+    urls:[{url:'https://slow.test/file',prefix:'slow'}, {url:'https://warm.test/file',prefix:'warm'}],
+    threads:2});
+  await sleep(140);
+  listener({target:'offscreen',type:'seg-replace',id:'busy',old:'slow',
+    urls:[{url:'https://fast.test/file',prefix:'fast'}]}, {}, () => {});
+  const done = await job;
+  ok('慢线路替换后完整下载', done.type==='seg-done' && fetched.some(u=>u.includes('fast.test')) &&
+    sameBytes(await readBlob(done.url),buf)==='', JSON.stringify(done));
+  ok('保留已连接的线路，避免慢片拖延', Date.now()-before<5000);
+}
+
 console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

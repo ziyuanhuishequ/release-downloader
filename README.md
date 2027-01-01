@@ -12,8 +12,8 @@
 > **① 免魔法直连。** 勾上扩展里的「GitHub 国内访问」开关，**不用梯子、不用改 hosts、不用装代理软件**，
 > `github.com` 的仓库页、Releases、Issues、代码树都能正常打开。
 >
-> **② 下载不经过镜像，所以快。** 页面浏览走镜像，**下载请求一律走「20 条加速线路池 + 多线程分片」**，
-> 线路一慢 5.5 秒就自动换下一条。同一个文件实测从 **30 KB/s 提升到 200–300 KB/s**，大文件差距更明显。
+> **② 多线路下载。** 文件可以经 GitHub 直连或第三方下载镜像传输。扩展会按实测速度选线，拥堵时尝试替换慢线。
+> 所有线路都拥堵时，实际速度仍取决于可用带宽。
 >
 > 不用装 exe，解压加载即可用 → [下载扩展](#下载)
 
@@ -25,34 +25,31 @@
 
 ## 下载
 
-**最新版就在同一个 Release（[v1.7.2](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)）里，桌面端和浏览器扩展都有**，
+**最新版就在同一个 Release（[v1.9.0](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)）里，桌面端和浏览器扩展都有**，
 不用在「桌面版」和「扩展版」两个页面之间来回找。
 
 | 用途 | 文件 |
 | --- | --- |
-| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.7.2.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-Desktop-v1.7.2.exe) |
-| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.7.2-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-macOS-v1.7.2-universal.zip) |
-| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-Ext-v1.6.2-chrome.zip) |
-| Firefox | [`GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.7.2/GitHub-Release-Downloader-Ext-v1.6.2-firefox.zip) |
+| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.9.0.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-Desktop-v1.9.0.exe) |
+| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.9.0-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-macOS-v1.9.0-universal.zip) |
+| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip) |
+| Firefox | [`GitHub-Release-Downloader-Ext-v1.9.0-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-Ext-v1.9.0-firefox.zip) |
 
-同一个 Release 里还有 `GitHub-Release-Downloader-Source-v1.7.2.zip`（Rust 源码）。
+同一个 Release 里还有 `GitHub-Release-Downloader-Source-v1.9.0.zip`（Rust 源码）。
 从 v1.7.1 起不再给扩展单独发版本：**一个最新版 = 桌面端 + 扩展 + 源码**，页面上「Latest」
 那一条点进去四样都能看到。老版本仍然各自独立，方便回退。
 
-> **桌面端 1.7.2 修了什么**：暂停再继续，有时会从 0 重下。原因是有些镜像不吃
-> `Range` 请求（直接返回 `200` 整包），旧代码一遇到就把 `.part` 分片全删了退回单连接；
-> 而线路顺序每次启动按测速重排，所以表现成「时好时坏」。现在换成「断点一个字节都
-> 不动，换条线路接着分片」，合并分片也改成「先写临时文件、整块写完再改名」，
-> 中途关程序也不会把已经下好的分片带走。
+### v1.9.0 使用提示
 
+- **晚高峰模式**。每天 19:00 至午夜优先完成一个文件，按分时记录选线。扩展可在设置中关闭。
+- **大文件续传**。扩展超过内存分片上限后优先使用浏览器私有文件系统。重启后点「继续」复用完整分片。
+- **新版提醒**。客户端和扩展显示新版与当前版本，点「立即更新」打开下载页。扩展还可为每个新版发一次系统通知。
 
-> **扩展 1.6.2 修了什么**：下载下来的文件名变成一串 UUID、没有后缀
-> （`7250d322-7d4e-4150-b692-c2121e18b8fe`），得自己加 `.zip` / `.exe` 才能用。
-> 原因在 Chrome 本身：只要有**任意一个**扩展注册了「接管下载文件名」的事件
-> （IDM、迅雷、各种下载管理器都会），浏览器就会忽略我们指定的文件名，而分片下载
-> 交出去的是内存里的 blob，本身不带名字，于是只剩地址里的 UUID。现在扩展自己也
-> 注册了这个事件，只把自己的名字抢回来；blob 还会按真实类型标注（zip / exe / dmg /
-> apk…），万一名字又被人抢，后缀至少是对的。
+- **晚高峰下载慢**时，先暂停其他大任务并重新测速。如果要用 IDM、NDM 或浏览器下载，点扩展图标，选择「暂停接管 15 分钟」，再点原网页文件名或把「复制」得到的原链粘贴到下载器。可提前恢复。已有任务不会转移，请按需暂停它，避免重复下载。
+- **校验文件**。两端默认核对 Release 资源的 SHA-256。有摘要且不匹配时不交付新文件。未取得摘要时会标明未校验。桌面端可在地址框右侧切换，扩展可在设置中切换。浏览器大文件校验需要临时磁盘空间。
+- **查看来源**。双击下载目录中的仓库快捷方式直接打开 GitHub 原仓库。文件旁还有项目说明，含简介、版本、原文件名和校验结果。分享文件夹前请留意其中的私有仓库信息。扩展设置可以关闭附档。
+- **右键粘贴**。仓库地址支持多行和替换选区，保存目录支持带引号的 Windows 路径。
+- **Token 安全**。API 授权头仅发送给官方 `api.github.com`。旧版用户如曾填写 Token，建议到 GitHub 撤销旧令牌，按需重新生成最小权限令牌。第三方镜像仍可能看到仓库路径和文件名。
 
 **装扩展**：解压到固定目录（别放临时目录，删了扩展就失效）→ `chrome://extensions`
 （Edge 是 `edge://extensions`）→ 右上角开启「开发者模式」→「加载已解压的扩展程序」→ 选解压出来的文件夹。
@@ -86,16 +83,13 @@ python tools/update_ext.py --firefox       # 装的是 Firefox 版
 - **国内免魔法直连 GitHub**（浏览器扩展）：勾上「GitHub 国内访问」，不用梯子、不改 hosts，
   仓库页 / Releases / Issues / 代码树都能正常浏览
 - **下载走加速通道，速度很快**（浏览器扩展）：点文件名就被接管，走 20 条线路池 + 多线程分片，
-  线路慢了 5.5 秒自动换下一条；实测同一文件 30 KB/s → 200–300 KB/s
+  低速时补测备用线路，断流时从已收到的字节接着请求
 - **多仓库批量扫描**：一行一个 `owner/repo`，一次扫完所有仓库的 Release
 - **只取最新版**：可过滤掉历史版本，也可手动点选需要的那几个文件
 - **自动归档**：按 `仓库/系统/` 建子文件夹，Windows / macOS / Linux / Android 各归各位，
   安卓的 `.apk/.aab` 不会再被丢进「其他」
-- **多连接分片下载**：大文件自动切成 4 / 6 / 8 段并发，失败自动回退单连接
-- **卡顿自愈**：10 秒没进展的连接自动断开重连，比同伴慢一大截的分片主动踢掉换线路，
-  界面会写明「正在换线路，约 5~15 秒恢复」，不用人工干预
-- **自动「暂停→继续」提速**：整体速度掉到本次峰值的 45% 以下时，所有连接一起断开重连，
-  效果等同于手动点「停止」再「开始」，通常 1~3 秒恢复且速度翻几倍（全程最多 5 次，间隔 ≥ 25 秒）
+- **多连接分片下载**：多条线路同时领取分片，快线路多领，慢片可换线续传
+- **拥堵处理**。客户端读取超时为 15 秒。分片持续偏慢时优先换掉慢片，速度整体下降时每次只尝试重连一个分片。
 - **断点续传**：中断后分片保留，下次启动在列表上方提示「有 N 个文件没下完」，一键接着下
 - **实时总速度**：底部进度条下方显示所有任务加起来的速度，掉到 0 会变红提示
 - **动态线路池**：内置 20 条镜像，启动后从仓库拉 `routes.json`（12 小时一次，拉不到就用本地缓存/内置表），
@@ -134,7 +128,7 @@ python tools/update_ext.py --firefox       # 装的是 Firefox 版
 
 ## 使用
 
-1. 按上面的[下载表](#下载)拿 `GitHub-Release-Downloader-Desktop-v1.7.0.exe`，双击运行，无需安装
+1. 按上面的[下载表](#下载)拿 `GitHub-Release-Downloader-Desktop-v1.9.0.exe`，双击运行，无需安装
 2. 在仓库框里填入 `owner/repo`，多个用换行分隔
 3. 点「扫描 Release」，列表出来后勾选需要的文件
 4. 选好保存目录，点「开始下载」
@@ -147,8 +141,8 @@ Pre-release 过滤、Token 获取方式等细节，界面上把鼠标停在对�
 > **① 免魔法直连。** 勾上扩展里的「GitHub 国内访问」开关，**不用梯子、不用改 hosts、不用装代理软件**，
 > `github.com` 的仓库页、Releases、Issues、代码树都能正常打开。
 >
-> **② 下载不经过镜像，所以快。** 页面浏览走镜像，**下载请求一律走「20 条加速线路池 + 多线程分片」**，
-> 线路一慢 5.5 秒就自动换下一条。同一个文件实测从 **30 KB/s 提升到 50M/S **，大文件差距更明显。
+> **② 下载选线。** 下载使用 GitHub 直连或第三方下载镜像。分片持续约 15 秒没收到数据会尝试备用线路。
+> 已有分片的任务在所有线路失效后，先等 10 秒再试，下一轮等 30 秒。仍未恢复会暂停。保持浏览器开启，稍后点「继续」。
 >
 
 同一个工具还有个纯浏览器版：在 GitHub Release 页面右下角直接勾选下载，不用装 exe。
@@ -167,7 +161,7 @@ Pre-release 过滤、Token 获取方式等细节，界面上把鼠标停在对�
 | --- | --- |
 | ![扩展弹窗](extension/screenshots/popup.png) | ![注入面板](extension/screenshots/content.png) |
 
-安装：下载 `GitHub-Release-Downloader-Ext-v1.6.1-chrome.zip` → 解压到固定目录 →
+安装：下载 `GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip` → 解压到固定目录 →
 打开 `chrome://extensions` → 开启「开发者模式」→「加载已解压的扩展程序」→ 选该目录。
 
 扩展 v1.3.0 起支持多线程分片（同一条最快线路上并发）、实时速度与剩余时间、
@@ -273,27 +267,17 @@ macOS：同一份源码直接 `cargo build --release` 即可（`build.rs` 只在
 2. **半开连接**：链路断了但对端不报错，客户端只能等超时。
 3. 磁盘写入被占用（杀毒软件扫描正在下载的安装包时最明显）。
 
-代码里对应的五道防线：
+客户端按以下方式处理拥堵。
 
-| 机制 | 位置 | 作用 |
-| --- | --- | --- |
-| 下载 agent 不设整体超时，只设 `timeout_read(15s)` | `dl_agent()` | 旧版用 `timeout(45s)` 是「整个请求」的时限，100MB 在慢速下 45 秒必被强杀重连，这是卡顿的主因 |
-| 单连接 10 秒内涨幅 < 48KB → 断开重连 | `download_segmented` 读循环 | 处理完全停滞 |
-| 每 1.5 秒采样各分片速度，慢于同伴 1/3 就断开换线路 | `download_segmented` 等待循环 | 处理「慢但没死」的拖后腿分片；只剩最后一段时按绝对速度判断 |
-| 整体速度连续两轮低于峰值 45% → 全体重连（自动「暂停→继续」） | `download_segmented` 等待循环 + `boost` 代际计数 | 处理「整条线路都变慢」，重新握手落到更快的 CDN 节点 |
-| 504/502/503 → 立刻换线路并拉黑，连撞 3 条就停 | `route_dead()` + `dead_routes` | 处理「镜像站整站挂了」。以前不分青红皂白重试 3 次，8 条线路就是 24 次 504，用户要白等好几分钟 |
+| 情况 | 处理方式 |
+| --- | --- |
+| 建连或读取超时 | 建连限制 10 秒，单次读取限制 15 秒，整个文件不设下载时限 |
+| 个别分片持续偏慢 | 连接运行满 5 秒，速度不到最快已完成分片的三分之一且剩余超过 256 KiB 时，尝试迁移未完成区间，每片最多两次 |
+| 整体下载较慢 | 有未分配分片和空余并发时，启动备用线路领取下一块。持续低速时减少新文件并发 |
+| 镜像接连报错 | 在前三个可用候选中保留 GitHub 直连，优先使用用户指定的线路 |
+| 服务器忽略续传请求 | 保留已有分片或单连接断点，提示稍后重试 |
 
-全局重连的实现：主线程把 `boost: AtomicU64` 加一，各分片线程在读循环里比对建连时记下的代际，
-一变就主动断开，然后从磁盘上的 `.partN` 长度续传。主动重启**不累计失败次数**，冷却 25 秒、
-全程最多 5 次、剩余不足 8MB 时不再触发，避免来回折腾。
-
-所有中断都从断点续传，不重下已经拿到的字节（`.partN` 是 append 写）。
-状态写进 `FileProg.note`（只放 `switch` / `boost` 标记，文案由界面映射），
-界面在状态列显示「换线路中…」或「重启提速中…」，底部状态行给出「正常现象、要等多久、请放心」的说明。
-
-实测（20MB 文件、本地模拟一条连接被限速到 18KB/s）：改造前 144 秒，改造后 4 秒，md5 一致。
-自动提速实测（`tools/boost_srv.py`，前 8 个请求 40KB/s、之后的请求全速）：23.7 秒完成，
-服务端日志可见 25.9 秒时全体重连、新连接直接跑满，md5 一致；不重连需 62 秒。
+扩展在内存或浏览器私有文件系统中保存分片。只有「磁盘分片」任务可以在浏览器重启后恢复完整分片。
 
 504 处理实测（`tools/err_srv.py`）：
 
@@ -372,7 +356,7 @@ https://another.example.com/
 `GitHub下载整理工具.exe --routes` 可以打印当前生效的线路表（便于确认 routes.txt 有没有被读到）。
 
 状态码处理见 `route_dead()`：`403/404/408/410/425/429/500/502/503/504/520~524` 视为「这条线路自己不可用」。
-4xx 立即换线；5xx 在同一条线路上补试 1 次（隔 0.7 秒）再换；换掉的线路写进本轮 `dead_routes` 黑名单，
+4xx 立即换线；5xx 在同一条线路上补试 1 次（隔 0.5 秒）再换；换掉的线路写进本轮 `dead_routes` 黑名单，
 多文件下载时后面的文件直接跳过它。连续 3 条线路都是线路级失败就停止尝试——线路表 20 条，
 不设这个闸门的话，全网挂掉时用户要盯着转好几分钟。
 
@@ -405,8 +389,9 @@ python tools/slowsrv.py <某个大文件> 18781 2000000 18000
 release-organizer.exe --dl http://127.0.0.1:18781/big.bin <大小> <输出目录> big.bin
 ```
 
-验证「自动暂停→继续提速」（前 8 个请求每个 40KB/s，客户端发现总速上不去会全体重连，
-之后的请求按 2.4MB/s 全速发；服务端日志应出现第二批请求）：
+对照测试可运行 python tools/bench_lanes.py 旧版程序 新版程序。测试文件 24 MiB，三条本地线路各限速 2 MiB/s，测试结束核对 SHA-256。运行 node tools/test_disk_resume.mjs 可验证磁盘续传。
+
+验证慢分片重连。前 8 个请求每个 40 KB/s，之后的请求按 2.4 MB/s 发送，可从服务端日志核对续传区间。
 
 ```bash
 python tools/boost_srv.py <某个 20MB 文件> 18783 40000 2400000 8

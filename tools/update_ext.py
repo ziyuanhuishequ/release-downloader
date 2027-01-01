@@ -59,27 +59,22 @@ def ver_tuple(tag):
     return tuple(int(x) for x in nums[:3]) if nums else (0, 0, 0)
 
 
-def latest_ext_release():
-    """扩展的每个版本都是独立的 ext-vX.Y.Z Release，取版本号最大的那个。"""
+def latest_ext_release(firefox=False):
+    """合并发布时桌面版和扩展版可以不同，直接比较对应浏览器的附件版本。"""
     rels = api(f"/repos/{REPO}/releases?per_page=50")
-    best = None
-    for r in rels:
-        tag = r.get("tag_name", "")
-        if not tag.startswith("ext-v"):
+    browser = "firefox" if firefox else "chrome"
+    pattern = re.compile(r"GitHub-Release-Downloader-Ext-v(\d+\.\d+\.\d+)-" + browser + r"\.zip", re.I)
+    candidates = []
+    for release in rels:
+        if release.get("draft") or release.get("prerelease"):
             continue
-        if best is None or ver_tuple(tag) > ver_tuple(best["tag_name"]):
-            best = r
-    if not best:
-        raise RuntimeError("没有找到扩展的 Release（tag 应该是 ext-vX.Y.Z）")
-    return best
-
-
-def pick_asset(rel, firefox):
-    want = "-firefox.zip" if firefox else "-chrome.zip"
-    for a in rel.get("assets", []):
-        if a["name"].endswith(want):
-            return a
-    raise RuntimeError(f"{rel['tag_name']} 里没有 {want} 附件")
+        for asset in release.get("assets", []):
+            match = pattern.fullmatch(asset["name"])
+            if match:
+                candidates.append((match[1], asset))
+    if not candidates:
+        raise RuntimeError("没有找到适用于当前浏览器的扩展安装包")
+    return max(candidates, key=lambda pair: ver_tuple(pair[0]))
 
 
 def download(url):
@@ -132,9 +127,8 @@ def main():
     args = ap.parse_args()
 
     conf = load_conf()
-    rel = latest_ext_release()
-    asset = pick_asset(rel, args.firefox)
-    print(f"最新扩展：{rel['tag_name']}  （{asset['name']}，{asset['size'] / 1024:.0f} KB）")
+    version, asset = latest_ext_release(args.firefox)
+    print(f"最新扩展：v{version}  （{asset['name']}，{asset['size'] / 1024:.0f} KB）")
 
     target = args.dir or conf.get("dir") or find_installed_dir()
     if not target and not args.check:
@@ -151,7 +145,7 @@ def main():
                 cur = ""
         print(f"安装目录：{target}")
         print(f"当前版本：{cur or '未知'}")
-        if cur and ver_tuple(cur) >= ver_tuple(rel["tag_name"].replace("ext-v", "")):
+        if cur and ver_tuple(cur) >= ver_tuple(version):
             print("已经是最新版了，不用更新。")
             if not args.check:
                 save_conf({"dir": target})
@@ -168,6 +162,11 @@ def main():
 
     print("下载中…")
     data = download(asset["browser_download_url"])
+    import hashlib
+    expected = asset.get("digest") or ""
+    if len(data) != asset["size"] or (expected.startswith("sha256:") and
+                                      hashlib.sha256(data).hexdigest() != expected[7:]):
+        raise RuntimeError("安装包校验失败，原扩展目录未修改")
     tmp = os.path.join(HERE, "_ext_update.zip")
     with open(tmp, "wb") as f:
         f.write(data)

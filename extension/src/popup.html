@@ -18,9 +18,10 @@
   </header>
 
   <!-- 有新版本才显出来（默认 hide），点了去官网下载页 -->
-  <div class="upd hide" id="updBar">
-    <span class="u1" id="updTxt">有新版本</span>
-    <button class="ub" id="updGo">去升级</button>
+  <div class="upd hide" id="updBar" role="status" aria-live="polite">
+    <span class="upd-arrow" aria-hidden="true">↑</span>
+    <div class="u1"><strong id="updTxt"></strong><small id="updHint"></small></div>
+    <button class="ub" id="updGo" title="打开官网下载页">立即更新</button>
   </div>
 
   <!-- GitHub 国内访问：开了以后 github.com 的页面会走整站镜像，下载照旧走线路池 -->
@@ -32,6 +33,10 @@
     </div>
   </div>
 
+  <div class="takeover">
+    <span id="takeoverTip" role="status">自动接管 Release 下载</span>
+    <button class="mini" id="btnTakeover">暂停接管 15 分钟</button>
+  </div>
   <div class="scan">
     <input id="repo" type="text" spellcheck="false" placeholder="owner/repo，例如 sharkdp/bat">
     <button id="btnScan" class="act">扫描</button>
@@ -39,6 +44,8 @@
 
   <div class="relbar hide" id="relbar">
     <select id="rel"></select>
+    <button class="source-link" id="repoOpen">打开仓库</button>
+    <button class="source-link" id="repoCopy">复制仓库地址</button>
     <button id="btnRe" class="mini" title="重新扫描">↻</button>
   </div>
 

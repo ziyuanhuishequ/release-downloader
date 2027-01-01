@@ -14,10 +14,11 @@ const HTML = `<!doctype html><html data-color-mode="light"><head><title>Release 
   <a class="other" href="/octocat/Hello-World/issues">Issues</a>
 </body></html>`;
 
-function boot(url, withContent, withMirror = true) {
+async function boot(url, withContent, withMirror = true) {
   const dom = new JSDOM(HTML, { url, pretendToBeVisual: true, runScripts: 'outside-only' });
   const w = dom.window;
-  const calls = { enqueue: [] };
+  const listeners = [];
+  const calls = { enqueue: [], changed: (...args) => listeners.forEach(fn => fn(...args)) };
   const store = { settings: { ghBoost: true, ghSite: 'https://gh-proxy.at9.net', subfolder: true, threads: 4 } };
   w.chrome = {
     runtime: {
@@ -37,6 +38,7 @@ function boot(url, withContent, withMirror = true) {
       }
     },
     storage: {
+      onChanged: { addListener: fn => listeners.push(fn) },
       local: {
         get: async (k) => (typeof k === 'string' ? { [k]: store[k] } : {}),
         set: async (o) => { Object.assign(store, o); }
@@ -46,6 +48,7 @@ function boot(url, withContent, withMirror = true) {
   w.eval(SRC('common.js'));
   if (withContent) w.eval(SRC('content.js'));
   if (withMirror) w.eval(SRC('mirror.js'));
+  await Promise.resolve();
   return { dom, w, calls };
 }
 
@@ -59,7 +62,7 @@ const tick = (ms) => new Promise((r) => setTimeout(r, ms || 60));
 /* ---------- 1. path 型镜像（at9）：点相对路径的下载链接 ---------- */
 console.log('\n[1] path 型镜像 · 点 release 文件');
 {
-  const { w, calls } = boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
+  const { w, calls } = await boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
   const a = w.document.querySelector('a.a1');
   const ev = new w.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   const notPrevented = a.dispatchEvent(ev);
@@ -79,7 +82,7 @@ console.log('\n[1] path 型镜像 · 点 release 文件');
 /* ---------- 2. path 型镜像：写死成 github.com 的绝对链接 ---------- */
 console.log('\n[2] path 型镜像 · 绝对链接');
 {
-  const { w, calls } = boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
+  const { w, calls } = await boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
   const a = w.document.querySelector('a.a2');
   const ev = new w.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   a.dispatchEvent(ev);
@@ -95,7 +98,7 @@ console.log('\n[2] path 型镜像 · 绝对链接');
 /* ---------- 3. 前缀型镜像（cors.isteed） ---------- */
 console.log('\n[3] prefix 型镜像');
 {
-  const { w, calls } = boot('https://cors.isteed.cc/https://github.com/octocat/Hello-World/releases/tag/v1.0.0', true);
+  const { w, calls } = await boot('https://cors.isteed.cc/https://github.com/octocat/Hello-World/releases/tag/v1.0.0', true);
   const a = w.document.querySelector('a.a1');
   const ev = new w.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   a.dispatchEvent(ev);
@@ -111,7 +114,7 @@ console.log('\n[3] prefix 型镜像');
 /* ---------- 4. 中键 ---------- */
 console.log('\n[4] 中键点文件');
 {
-  const { w, calls } = boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
+  const { w, calls } = await boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
   const a = w.document.querySelector('a.a1');
   const ev = new w.MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 });
   a.dispatchEvent(ev);
@@ -124,7 +127,7 @@ console.log('\n[4] 中键点文件');
 /* ---------- 5. 带修饰键：保留浏览器行为 ---------- */
 console.log('\n[5] Ctrl+点击');
 {
-  const { w, calls } = boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
+  const { w, calls } = await boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
   const a = w.document.querySelector('a.a1');
   const ev = new w.MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ctrlKey: true });
   a.dispatchEvent(ev);
@@ -137,7 +140,7 @@ console.log('\n[5] Ctrl+点击');
 /* ---------- 6. 非 release 链接不受影响 ---------- */
 console.log('\n[6] 普通链接');
 {
-  const { w, calls } = boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
+  const { w, calls } = await boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', true);
   const a = w.document.querySelector('a.other');
   const ev = new w.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   a.dispatchEvent(ev);
@@ -149,7 +152,7 @@ console.log('\n[6] 普通链接');
 /* ---------- 7. 内容脚本没注入时不能把用户点死 ---------- */
 console.log('\n[7] 面板不在时的兜底');
 {
-  const { w, calls } = boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', false);
+  const { w, calls } = await boot('https://gh-proxy.at9.net/octocat/Hello-World/releases/tag/v1.0.0', false);
   const a = w.document.querySelector('a.a1');
   const ev = new w.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   a.dispatchEvent(ev);
@@ -162,7 +165,7 @@ console.log('\n[7] 面板不在时的兜底');
 /* ---------- 8. github.com 原生页面：点文件同样走加速通道 ---------- */
 console.log('\n[8] 原生 github.com 页面 · 点 release 文件');
 {
-  const { w, calls } = boot('https://github.com/octocat/Hello-World/releases/tag/v1.0.0', true, false);
+  const { w, calls } = await boot('https://github.com/octocat/Hello-World/releases/tag/v1.0.0', true, false);
   const a = w.document.querySelector('a.a1');
   const ev = new w.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   a.dispatchEvent(ev);
@@ -171,6 +174,19 @@ console.log('\n[8] 原生 github.com 页面 · 点 release 文件');
   const item = calls.enqueue[0] && calls.enqueue[0][0];
   ok('入队的是 github 原地址', item && item.url.indexOf('https://github.com/') === 0, item && item.url);
   ok('只入队一次', calls.enqueue.length === 1, String(calls.enqueue.length));
+  w.close();
+}
+
+for (const host of ['github.com', 'gh-proxy.at9.net']) {
+  const {w, calls} = await boot('https://' + host + '/octocat/Hello-World/releases/tag/v1', true, host !== 'github.com');
+  const a = w.document.querySelector('a.a1');
+  calls.changed({takeoverUntil:{newValue:Date.now()+900000}}, 'local');
+  const click = () => a.dispatchEvent(new w.MouseEvent('click', {bubbles:true, cancelable:true, button:0}));
+  ok(host + ' 暂停时点击放行', click() && calls.enqueue.length === 0);
+  calls.changed({takeoverUntil:{newValue:Date.now()-1}}, 'local');
+  ok(host + ' 到期恢复', !click());
+  await tick();
+  ok(host + ' 恢复后只入队一次', calls.enqueue.length===1);
   w.close();
 }
 

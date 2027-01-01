@@ -147,6 +147,7 @@
    *    万一面板没接住（内容脚本还没注入/刚更新没重载），就退回原来的跳转，
    *    宁可慢一点，也不能让用户点了没反应。 */
   function takeDownload(e) {
+    if (takeoverPaused()) return;
     if (e.defaultPrevented) return;
     // 带修饰键的保留浏览器自己的行为（Ctrl+点击 = 新标签）
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;

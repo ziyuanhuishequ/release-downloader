@@ -45,6 +45,10 @@ console.log('\n[1] 版本比较与选包');
     { tag_name: 'ext-v1.10.0', html_url: 'b' },                // 数字最大的一版
     { tag_name: 'ext-v1.9.3', html_url: 'c' },
   ];
+  const merged = w.pickExtRelease([{tag_name:'v1.9.0', assets:[
+    {name:'GitHub-Release-Downloader-Ext-v1.8.0-chrome.zip'}
+  ]}], '1.6.2');
+  ok('合并的 Release 以扩展包版本为准', merged && merged.hasUpdate && merged.ver === '1.8.0');
   const best = w.pickExtRelease(list, '1.6.0');
   ok('挑出 1.10.0 而不是 1.9.3', best && best.tag === 'ext-v1.10.0', best && best.tag);
   ok('判定为有新版本', !!(best && best.hasUpdate));
@@ -101,7 +105,7 @@ ok('收起状态下图标上有「新」角标', !!(fab && fab.querySelector('.n
 fab.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
 await tick(300);
 const text = sr.textContent || '';
-ok('面板顶部出现新版本横幅', /发现新版本/.test(text) && /ext-v1\.6\.1/.test(text), text.slice(0, 120));
+ok('面板顶部出现新版本横幅', /发现新版本/.test(text) && /v1\.6\.1/.test(text), text.slice(0, 120));
 
 const rows = sr.querySelectorAll('.row');
 ok('读到 3 个文件', rows.length === 3, String(rows.length));
@@ -148,7 +152,7 @@ ok('入队用的是 github 原地址', (calls.enqueue[0] || []).every((i) => /^h
 // 升级按钮 → 打开官网下载页
 sr.getElementById('updGo').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
 await tick(80);
-ok('点「去升级」打开官网下载页', calls.openUrl.length === 1 && /ziyuanhuishequ\.github\.io/.test(calls.openUrl[0]),
+ok('点「立即更新」打开官网下载页', calls.openUrl.length === 1 && /ziyuanhuishequ\.github\.io/.test(calls.openUrl[0]),
   JSON.stringify(calls.openUrl));
 
 // 标题栏的 B 站图标 → 打开作者主页

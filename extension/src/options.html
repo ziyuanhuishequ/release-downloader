@@ -24,6 +24,14 @@
         <i>文件存到「下载/仓库名/系统/文件名」，Windows、macOS、Linux、安卓各一个文件夹；关掉就都堆在下载目录</i>
       </span>
     </label>
+    <label class="line">
+      <input type="checkbox" id="verify">
+      <span><b>自动校验 SHA-256</b><i>有发布摘要时，核对通过才保存。没有摘要时会标明未校验。大文件校验需要临时磁盘空间。</i></span>
+    </label>
+    <label class="line">
+      <input type="checkbox" id="projectInfo">
+      <span><b>保存仓库链接和项目说明</b><i>双击仓库快捷方式直达 GitHub，项目说明另存为文本，包含版本、来源和校验结果。</i></span>
+    </label>
     <div class="preview">保存路径示例：<code id="pathPreview">bat/Windows/bat-v0.24.0-x86_64-pc-windows-msvc.zip</code></div>
 
     <label class="line">
@@ -57,6 +65,13 @@
     </label>
 
     <label class="line">
+      <input type="checkbox" id="notifyUpdate">
+      <span>
+        <b>发现新版时发送系统通知</b>
+        <i>每个正式版本只提醒一次。关闭后仍可在扩展图标和弹窗中看到新版。</i>
+      </span>
+    </label>
+    <label class="line">
       <input type="checkbox" id="notify">
       <span>
         <b>下载完成后弹系统通知</b>
@@ -73,6 +88,14 @@
 
   <section class="card">
     <h2>下载加速</h2>
+    <label class="line">
+      <input type="checkbox" id="smartPeak">
+      <span><b>晚高峰模式</b><i>每天 19:00 至午夜优先下载一个文件，降低每条线路的并发数。按本机时间和真实传输记录选线。</i></span>
+    </label>
+    <label class="line">
+      <input type="checkbox" id="diskSegments">
+      <span><b>大文件使用磁盘分片</b><i>超过内存上限时暂存到浏览器私有文件系统。重启后点「继续」复用完整分片。完成或取消后清理。请预留约两倍文件大小的空间。</i></span>
+    </label>
 
     <label class="line">
       <input type="checkbox" id="segEnabled">
@@ -90,11 +113,11 @@
         <option value="4">4 个连接（推荐）</option>
         <option value="6">6 个连接</option>
       </select>
-      <i>每条线路最多开几个连接。浏览器对同一域名上限是 6 条，默认 4 条 × 最多 5 条线路 ≈ 20 路并行；镜像按 IP 限速时多线路才是真提速</i>
+      <i>每条线路最多开几个连接。浏览器对同一域名上限是 6 条，默认同时使用最多 3 条线路，高峰期最多 5 条，每条最多 2 个连接</i>
     </label>
 
     <label class="line">
-      <span class="lab">分片上限</span>
+      <span class="lab">内存分片上限</span>
       <select id="segMaxMB">
         <option value="32">32 MB</option>
         <option value="64">64 MB</option>
@@ -103,7 +126,7 @@
         <option value="512">512 MB（推荐）</option>
         <option value="1024">1 GB</option>
       </select>
-      <i>超过这个大小改走浏览器单连接（单连接通常只有几十 KB/s）。分片要在内存里拼装，512 MB 以内基本没问题</i>
+      <i>超过上限优先使用磁盘分片。关闭此功能或浏览器不支持时使用单连接。</i>
     </label>
 
     <label class="line">
@@ -122,11 +145,10 @@
     <h2>GitHub Token <span class="opt">可选</span></h2>
     <p class="note">
       不填也能用，但 GitHub 匿名接口每小时只有 60 次，扫描多了会返回 403。
-      填一个只读的 Personal Access Token（<code>public_repo</code> 或无任何勾选即可）能提到 5000 次/小时，
-      也能读到你自己的私有仓库。
+      可按需填写最小权限的 GitHub Token。访问私有仓库时，只为所需仓库授予内容读取权限。
     </p>
     <input type="password" id="token" placeholder="ghp_... 或 github_pat_...（只保存在本机浏览器）" spellcheck="false">
-    <p class="note tiny">Token 存在 chrome.storage.local，不会上传到任何服务器。</p>
+    <p class="note tiny">Token 保存在本地，仅发送给 api.github.com。第三方镜像使用匿名请求。</p>
   </section>
 
   <section class="card">
@@ -161,7 +183,7 @@
     <h2>GitHub 国内访问 <span class="opt">免梯子</span></h2>
     <p class="note">
       开启后，浏览器访问 <code>github.com</code> 的页面会自动转到国内可用的整站镜像，能正常浏览仓库、Releases、代码、Issues。
-      只重定向「页面打开」这一种请求，<b>下载文件的请求完全不经过镜像</b>，仍旧走上面的线路池——所以下载速度和断点续传都不受影响。
+      只重定向「页面打开」这一种请求，<b>下载文件单独选线</b>，仍旧走上面的线路池——所以下载速度和断点续传都不受影响。
     </p>
     <div class="line">
       <label class="lab">开关</label>

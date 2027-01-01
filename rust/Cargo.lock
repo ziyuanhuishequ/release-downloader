@@ -2076,10 +2076,12 @@ dependencies = [
 
 [[package]]
 name = "release-organizer"
-version = "1.7.2"
+version = "1.9.0"
 dependencies = [
  "eframe",
  "egui_extras",
+ "libc",
+ "ring",
  "serde_json",
  "ureq",
  "windows-sys 0.61.2",

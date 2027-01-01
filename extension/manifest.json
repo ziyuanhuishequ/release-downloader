@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GitHub Release 下载助手",
-  "version": "1.6.2",
-  "description": "在 GitHub 发布页一键勾选资源、自动测速选最快镜像、按仓库版本归档下载；内置国内镜像和多通道 API，没梯子也能打开 GitHub、扫描仓库。",
+  "version": "1.9.0",
+  "description": "在 GitHub 发布页一键勾选资源、自动测速选最快镜像、按系统归档并校验 SHA-256；内置国内镜像和多通道 API，没梯子也能打开 GitHub、扫描仓库。",
   "minimum_chrome_version": "109",
   "icons": {
     "16": "icons/icon16.png",
@@ -32,6 +32,7 @@
     "downloads",
     "contextMenus",
     "notifications",
+    "alarms",
     "offscreen",
     "declarativeNetRequest",
     "scripting",

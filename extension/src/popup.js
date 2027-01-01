@@ -208,17 +208,22 @@
     var html = '';
     if (live.length) {
       html += '<div class="sec-title">' +
-        (running.length ? '正在下载 ' + running.length + ' 个' : '任务已暂停') +
-        (paused ? ' · ' + paused + ' 个已暂停' : '') +
+        (running.length ? '正在下载 ' + running.length + ' 个' : paused + ' 个任务已暂停') +
+        (running.length && paused ? ' · ' + paused + ' 个已暂停' : '') +
         (totalSpeed ? ' · 共 ' + fmtSpeed(totalSpeed) : '') + '</div>';
+      var advice = congestionAdvice(live);
+      if (advice) html += '<div class="busy-tip">' + esc(advice) + '</div>';
       live.slice(0, 4).forEach(function (t) {
         var total = t.total || t.size || 0;
         var pct = total > 0 ? Math.min(100, Math.round(t.received / total * 100)) : 0;
         var eta = (t.speed && total) ? fmtEta((total - t.received) / t.speed) : '';
         var meta;
-        if (t.status === 'paused') meta = pct + '%';   // 「已暂停」由角标显示，这里不重复
+        if (t.status === 'paused') meta = t.held ? pct + '% · 已保留分片' : (t.error || pct + '%');   // 「已暂停」由角标显示，这里不重复
         else if (t.status === 'probing') meta = '选线中…';
         else if (t.status === 'queued') meta = '排队中';
+        else if (t.retryAt) meta = '等待重试 · ' + Math.max(0, Math.ceil((t.retryAt - Date.now()) / 1000)) + ' 秒';
+        else if (t.stalled) meta = '暂时无数据';
+        else if (t.verifying) meta = '校验 SHA-256…';
         else if (t.boosting) meta = '自动提速中…';
         else {
           meta = pct + '%';
@@ -229,10 +234,11 @@
         if (t.status === 'paused') tag = '<span class="tflag pause">已暂停</span>';
         else if (t.slow && t.status === 'downloading') tag = '<span class="tflag bad">速度慢</span>';
         else if (t.boosting) tag = '<span class="tflag ok">提速</span>';
-        else if (t.segmented && t.status === 'downloading') {
+        else if (!t.whole && t.segmented && t.status === 'downloading') {
           tag = '<span class="tflag">' + ((t.segLanes || 0) >= 2 ? t.segLanes + ' 线并发' : '多线程') + '</span>';
         }
 
+        if (t.disk) tag += '<span class="tflag">磁盘分片</span>';
         var laneTip = '';
         if (t.segLaneInfo && t.segLaneInfo.length) {
           laneTip = t.segLaneInfo.map(function (x) {
@@ -240,7 +246,7 @@
           }).join('\n');
         }
 
-        var acts = '';
+        var acts = '<span data-url="' + esc(t.url) + '">' + linkButtons() + '</span>';
         if (t.status === 'paused') {
           acts += '<button class="lnk go2" data-rs="' + esc(t.id) + '">继续</button>';
         } else {
@@ -270,6 +276,7 @@
       var r = recent[0];
       html += '<div class="tlast ' + (r.status === 'failed' ? 'bad' : 'ok') + '">' +
         (r.status === 'failed' ? '刚才失败：' : '刚完成：') + esc(r.name) +
+        (r.check ? ' · ' + esc(r.check) : '') +
         (r.error ? '（' + esc(r.error) + '）' : '') + '</div>';
     }
     return html;
@@ -281,8 +288,10 @@
     if (!wrap) return;
     var keep = wrap.innerHTML;
     var next = taskStripHtml();
-    if (keep === next) return;
+    if (keep === next && wrap.dataset.bound) return;
+    wrap.dataset.bound = '1';
     wrap.innerHTML = next;
+    wireSourceLinks(wrap);
     wrap.querySelectorAll('[data-pz]').forEach(function (b) {
       b.onclick = async function () {
         b.disabled = true;
@@ -325,7 +334,7 @@
   }
 
   function renderBody() {
-    var html = '<div id="taskWrap">' + taskStripHtml() + '</div>';
+    var html = '<div id="taskWrap"></div>';
     if (st.via) {
       html += '<div class="via">直连 GitHub API 不通，已自动经 <b>' + esc(st.via) + '</b> 读取</div>';
     }
@@ -338,6 +347,7 @@
         : '<div id="assetWrap"><div class="msg"><b>' + esc(st.error) + '</b>检查仓库地址是否正确；私有仓库需要在设置里填 GitHub Token。' +
           '<br><span class="tiny2">直连和镜像都试过了。仍然不行的话，多半是仓库名写错或这个仓库确实不存在。</span></div></div>';
       bodyEl.innerHTML = html;
+      renderTasks();
       if (bgDown) showBgBanner();
       return;
     }
@@ -347,6 +357,7 @@
         '<div>例如 <b style="color:#1A1E30">sharkdp/bat</b>，或在 GitHub 的 Release 页面看右下角面板。</div>' +
         '<div style="margin-top:8px;color:#8A8577">github.com 打不开也能用：这里读的是 GitHub API，走的是独立的多条通道。</div></div></div>';
       bodyEl.innerHTML = html;
+      renderTasks();
       return;
     }
 
@@ -360,7 +371,7 @@
             '<div class="cb"></div>' +
             '<div class="nm">' + esc(a.name) + '</div>' +
             '<span class="bd">' + esc(ss.text) + '</span>' +
-            '<div class="sz">' + (a.size ? fmtSize(a.size) : '—') + '</div></div>';
+            linkButtons() + '<div class="sz">' + (a.size ? fmtSize(a.size) : '—') + '</div></div>';
         }).join('')
       : '<div class="msg">' + (st.onlyNew && st.assets.length
           ? '这个版本的文件都下过了，取消「只看未下载」就能再下一次。'
@@ -368,7 +379,9 @@
 
     html += '<div id="assetWrap">' + rows + '</div>';
     bodyEl.innerHTML = html;
+    renderTasks();
 
+    wireSourceLinks(bodyEl);
     bodyEl.querySelectorAll('.row').forEach(function (el) {
       el.onclick = function () {
         var n = el.getAttribute('data-name');
@@ -531,7 +544,7 @@
       return {
         url: a.url,
         asset: a.name,
-        size: a.size,
+        size: a.size, digest: a.digest, intro: (st.release.body || "").slice(0, 600),
         owner: owner,
         repo: repoName,
         tag: st.release.tag,
@@ -566,7 +579,7 @@
   async function poll() {
     var res = await bgSend('state', {});
     if (!res || !res.tasks) return;
-    var sig = res.tasks.map(function (t) { return t.id + t.status + t.received + '/' + t.total; }).join('|');
+    var sig = res.tasks.map(function (t) { return t.id + t.status + t.received + '/' + t.total + t.busy + t.stalled + t.verifying + t.error + (t.retryAt ? Math.ceil((t.retryAt - Date.now()) / 1000) : 0); }).join('|');
     var changed = sig !== st.taskSig;
     if (changed) {
       st.taskSig = sig;
@@ -712,10 +725,48 @@
 
   /* ---------- 装配 ---------- */
 
+  function setupTakeover() {
+    var btn = $('btnTakeover');
+    if (!btn) return;
+    function paint() {
+      var paused = takeoverUntil > Date.now();
+      btn.setAttribute('aria-pressed', String(paused));
+      btn.textContent = paused ? '恢复接管' : '暂停接管 15 分钟';
+      $('takeoverTip').textContent = paused
+        ? '已放行新下载 · ' + Math.ceil((takeoverUntil - Date.now()) / 60000) + ' 分钟内恢复'
+        : '自动接管 Release 下载';
+    }
+    btn.onclick = async function () {
+      btn.disabled = true;
+      try {
+        var until = takeoverUntil > Date.now() ? 0 : Date.now() + 15 * 60000;
+        await EXT.storage.local.set({ takeoverUntil: until });
+        takeoverUntil = until;
+        paint();
+      } catch (e) {
+        $('takeoverTip').textContent = '切换失败，请重试';
+      } finally { btn.disabled = false; }
+    };
+    paint();
+    setInterval(paint, 1000);
+  }
+
   async function init() {
+    setupTakeover();
     st.settings = await getSettings();
 
     $('btnScan').onclick = scan;
+    $('repoOpen').onclick = function () {
+      bgSend('open-url', { url: 'https://github.com/' + st.repo + '?ghdl_original=1' });
+    };
+    $('repoCopy').onclick = async function () {
+      var url = 'https://github.com/' + st.repo;
+      try {
+        await navigator.clipboard.writeText(url);
+        $('repoCopy').textContent = '已复制';
+        setTimeout(function () { $('repoCopy').textContent = '复制仓库地址'; }, 1600);
+      } catch (e) { window.prompt('请复制仓库地址', url); }
+    };
     $('btnRe').onclick = function () { scan(); };
     $('btnGo').onclick = download;
     $('rel').onchange = function () { pickRelease(parseInt($('rel').value, 10) || 0); };
@@ -801,7 +852,8 @@
       if (!u || u.error || !u.hasUpdate) return;
       var bar = $('updBar');
       if (!bar) return;
-      $('updTxt').textContent = '有新版本 ' + (u.tag || u.ver) + '（当前 v' + (u.cur || extVersion()) + '）';
+      $('updTxt').textContent = '发现新版本 v' + u.ver;
+      $('updHint').textContent = '当前 v' + (u.cur || extVersion()) + ' · 下载后覆盖并重新加载';
       bar.classList.remove('hide');
       $('updGo').onclick = function () {
         bgSend('open-url', { url: u.site || u.url || APP_INFO.repo + '/releases' });
@@ -809,5 +861,12 @@
     } catch (e) {}
   }
 
+  try {
+    EXT.storage.onChanged.addListener(function (changes, area) {
+      if (area !== 'local' || !changes.extUpd) return;
+      if (changes.extUpd.newValue && changes.extUpd.newValue.hasUpdate) checkUpd();
+      else $('updBar').classList.add('hide');
+    });
+  } catch (e) {}
   init();
 })();

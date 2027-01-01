@@ -102,7 +102,9 @@ ok('正则总长在 Chrome 2KB 限制内（' + reLen + ' 字节）', reLen < 400
 /* ---------- 3. ghFetch 多通道 ---------- */
 console.log('\n[3] API 多通道兜底');
 const tried = [];
-ctx.fetch = async (url) => {
+const authTargets = [];
+ctx.fetch = async (url, options) => {
+  if (options.headers.Authorization) authTargets.push(new URL(url).origin);
   tried.push(url);
   if (url.startsWith('https://api.github.com')) throw new TypeError('Failed to fetch');   // 模拟被墙
   if (url.startsWith('https://gh-proxy.org/https://api.github.com')) {
@@ -114,7 +116,8 @@ ctx.fetch = async (url) => {
   throw new TypeError('nope');
 };
 const t0 = Date.now();
-const data = await ctx.ghFetch('/repos/a/b/releases?per_page=1', {});
+const data = await ctx.ghFetch('/repos/a/b/releases?per_page=1', {token:'test-only'});
+ok('授权头只发给 GitHub 官方 API', authTargets.join() === 'https://api.github.com');
 ok('直连失败后由镜像返回数据', Array.isArray(data) && data[0].tag_name === 'v1.0.0', JSON.stringify(data));
 ok('确实尝试过直连和镜像', tried.some((u) => u.startsWith('https://api.github.com')) && tried.some((u) => u.includes('gh-proxy')),
   tried.join(' , '));
@@ -229,6 +232,35 @@ canceledIds.length = 0;
 onCreatedFn({ id: 99, url: 'https://gh-proxy.at9.net/a/b/archive/refs/heads/main.zip' });
 await new Promise((r) => globalThis.setTimeout(r, 80));
 ok('非 release 资源的下载不干预', canceledIds.indexOf(99) < 0, canceledIds.join());
+
+store.takeoverUntil = Date.now() + 900000;
+onCreatedFn({id:100,url:mirrorAsset});
+await new Promise(resolve => setTimeout(resolve, 60));
+ok('暂停接管时后台不取消镜像下载', !canceledIds.includes(100));
+store.takeoverUntil = 0;
+onCreatedFn({id:101,url:mirrorAsset,byExtensionId:'another-manager'});
+await new Promise(resolve => setTimeout(resolve, 60));
+ok('其他扩展发起的任务不被取消', !canceledIds.includes(101));
+ok('整站镜像开启时也能打开原链', new RegExp(rulesP[0].condition.regexFilter)
+  .test('https://github.com/a/b/releases/download/v1/app.zip'));
+ok('前缀镜像还原原链',ctx.originalAsset(ourUrl)==='https://github.com/a/b/releases/download/v1.0.0/z.zip');
+
+const calls = [];
+ctx.probeOne = async route => ({code:206,ok:true,bps:route.prefix==='C'?500000:100});
+ctx.segSend = msg => calls.push(msg);
+ctx.settingsCache = {autoProbe:true};
+const task = {status:'downloading', id:'busy', segmented:true, segLanes:2, routePrefix:'A',
+  segActive:['A','B'], segPool:['A','B','C','D'].map(prefix=>({url:prefix, prefix})),
+  laneRates:{A:100000,B:1000}, speed:101000, busySince:Date.now()-13500, received:12345};
+ctx.judgeSlow(task);
+await new Promise(resolve => setTimeout(resolve, 5));
+ok('拥堵时只替换慢线，保留快线与进度', task.busy && calls[0]?.type==='seg-replace' &&
+  calls[0].old==='B' && task.segActive.join()==='A,C' && task.received===12345,JSON.stringify(calls));
+ctx.judgeSlow(task);
+ok('限制补测频率', task.extraRounds===1);
+task.speed = 1024*1024;
+ctx.judgeSlow(task);
+ok('速度恢复后移除提示',!task.busy);
 
 console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

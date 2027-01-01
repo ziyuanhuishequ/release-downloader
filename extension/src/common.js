@@ -16,7 +16,7 @@ var EXT = (IS_FF && typeof browser !== 'undefined' && browser && browser.runtime
 
 var APP_INFO = {
   name: 'GitHub Release 下载助手',
-  version: '1.6.2',
+  version: '1.9.0',
   repo: 'https://github.com/ziyuanhuishequ/release-downloader'
 };
 
@@ -47,17 +47,22 @@ function extVersion() {
   return APP_INFO.version;
 }
 
-/* 从 releases 列表里挑扩展的最新一版（tag 形如 ext-v1.5.1），和当前版本比一下。
- * 返回 null 表示 Releases 里还没有扩展包（只有桌面版）。 */
+/* 合并发布后版本以附件为准，同时兼容历史 ext-v 标签。 */
 function pickExtRelease(list, curVersion) {
   var best = null;
   (list || []).forEach(function (x) {
-    var tag = (x && x.tag_name) || '';
-    if (tag.indexOf('ext-v') !== 0) return;
-    var v = verNum(tag.slice(5));
-    if (!best || cmpVer(v, best.v) > 0) {
-      best = { v: v, tag: tag, url: (x && x.html_url) || '', notes: (x && x.body) || '' };
-    }
+    if (!x || x.draft || x.prerelease) return;
+    var versions = (x.assets || []).map(function (a) {
+      var m = /^GitHub-Release-Downloader-Ext-v(\d+\.\d+\.\d+)-(?:chrome|firefox)\.zip$/i.exec(a.name);
+      return m && m[1];
+    }).filter(Boolean);
+    if (!versions.length && /^ext-v\d+\.\d+\.\d+$/.test(x.tag_name)) versions.push(x.tag_name.slice(5));
+    versions.forEach(function (ver) {
+      var v = verNum(ver);
+      if (!best || cmpVer(v, best.v) > 0) {
+        best = { v: v, tag: 'ext-v' + ver, url: x.html_url || '', notes: x.body || '' };
+      }
+    });
   });
   if (!best) return null;
   var cur = curVersion || extVersion();
@@ -130,17 +135,22 @@ var BUILTIN_SITES = [
 ];
 
 var DEFAULT_SETTINGS = {
+  verify: true,
+  projectInfo: true,
   concurrency: 2,          // 同时下载几个文件
   subfolder: true,         // 按 仓库/版本 归档
   autoProbe: true,         // 下载前先测速选线
   maxRetries: 4,           // 单文件换线路重试上限
   extraRoutes: [],         // 自定义线路 [{name, prefix}]
   token: '',               // GitHub Token（可选，提高 API 额度、支持私有仓库）
+  notifyUpdate: true,     // 同一正式版最多提醒一次
   notify: true,            // 批量完成后系统通知
   preferWindows: false,    // 默认只勾选 Windows 资源
   segEnabled: true,        // 分片并发下载（多线程）
   threads: 4,              // 每个文件切几片
-  segMaxMB: 512,           // 超过这个大小改走浏览器单连接（拼装在内存里做，太大怕撑爆）
+  segMaxMB: 512,           // 内存分片上限
+  diskSegments: true,
+  smartPeak: true,
   lowSpeedKB: 40,          // 低于这个速度算「慢」，用来提示换线路
   preferRoute: '',         // 手动固定使用的线路前缀（空 = 自动挑）
   ghBoost: false,          // GitHub 国内访问总开关
@@ -153,7 +163,7 @@ var DEFAULT_SETTINGS = {
  * api.github.com 在国内同样被污染，只走直连等于把「粘贴仓库地址就能下」这条
  * 最核心的能力废掉。实测 gh-proxy.org / gh-proxy.com 能完整代理 API 并回 JSON，
  * 所以 API 也做成和下载一样的多通道：直连优先，不通就换镜像，并记住上次成功的。
- * 注意：走镜像时额度算在镜像服务器 IP 上，更容易撞匿名限额——填 Token 可以绕开。 */
+ * 注意：走镜像时额度算在镜像服务器 IP 上，更容易撞匿名限额——Token 只用于 GitHub 官方 API。 */
 var API_BASE = 'https://api.github.com';
 var API_CHANNELS = [
   { name: '直连', base: API_BASE },
@@ -430,6 +440,20 @@ function prefKey(prefix) {
 }
 
 /* 线路健康度：跨文件累计，用来在没测速数据时也优先挑历史上靠谱的线路 */
+function eveningMode(settings, hour) {
+  if (hour === undefined) hour = new Date().getHours();
+  return (!settings || settings.smartPeak !== false) && hour >= 19 && hour < 24;
+}
+
+function timedSpeed(stats, prefix, current, evening) {
+  var s = stats && stats[prefix];
+  var last = s && s[evening ? 'evening' : 'day'];
+  if (!last || !last.ts) return current;
+  var w = 0.6 * Math.pow(0.5, Math.max(0, Date.now() - last.ts) / 604800000);
+  var latency = 1 + Math.min(last.first || 0,15000)/30000;
+  return current * (1-w) + last.speed * last.reliability * w / latency;
+}
+
 function routeScore(stats, prefix) {
   var s = stats && stats[prefix];
   if (!s) return -1;                       // 没数据：排在有数据的后面
@@ -732,5 +756,76 @@ function onMessage(handler, keepAlive) {
     if (ret === false) return false;          // 明确表示「不是发给我的」，交给别的监听器
     if (ret === true || keepAlive) return true;
     return false;
+  });
+}
+
+// 接管开关只控制自动拦截。用户主动从面板发起的任务仍可下载。
+var takeoverUntil = 0;
+var takeoverReady = false;
+var takeoverRevision = 0;
+function takeoverPaused() {
+  return !takeoverReady || takeoverUntil > Date.now();
+}
+try {
+  EXT.storage.local.get('takeoverUntil').then(function (got) {
+    if (!takeoverRevision) takeoverUntil = Number(got.takeoverUntil) || 0;
+    takeoverReady = true;
+  }).catch(function () {});
+  EXT.storage.onChanged.addListener(function (changes, area) {
+    if (area !== 'local' || !changes.takeoverUntil) return;
+    takeoverRevision++;
+    takeoverUntil = Number(changes.takeoverUntil.newValue) || 0;
+    takeoverReady = true;
+  });
+} catch (e) {}
+
+var BUSY_TIP = '线路持续偏慢。可先暂停其他任务、重新测速，或点扩展图标暂停接管，再复制原链给 IDM / NDM。晚高峰也可稍后重试。';
+
+function congestionAdvice(live) {
+  if (live.some(function (t) { return t.disk && t.status === 'paused'; })) {
+    return '已暂停。点「继续」可复用磁盘上完整的分片，取消任务会清除暂存。';
+  }
+  if (live.some(function (t) { return t.held; })) {
+    return '线路暂不可用，分片已暂停。请保持浏览器开启，稍后点「继续」。';
+  }
+  var active = live.filter(function (t) { return t.status === 'downloading'; });
+  if (active.some(function (t) { return t.retryAt; })) {
+    return '线路暂时繁忙，已保留分片，将自动重试。请保持浏览器开启。';
+  }
+  if (active.some(function (t) { return t.stalled; })) {
+    return '暂时没有收到数据。可等待恢复，或复制原链改用客户端。暂停接管后也可交给 IDM / NDM。';
+  }
+  if (active.some(function (t) { return t.busy; })) return BUSY_TIP;
+  return active.some(function (t) { return t.peak; }) ? '晚高峰模式 · 优先完成当前文件，自动调整下载线路。' : '';
+}
+
+function originalAsset(url) {
+  var p = parseAssetUrl(ghCanonical(url));
+  return p ? releaseUrl(p.owner, p.repo, p.tag, p.asset) : '';
+}
+
+function linkButtons() {
+  return '<button class="source-link" data-source="open" title="打开 GitHub 原始下载地址">原链</button>' +
+    '<button class="source-link" data-source="copy" title="复制 GitHub 原始下载地址">复制</button>';
+}
+function wireSourceLinks(root) {
+  root.querySelectorAll('[data-source]').forEach(function (button) {
+    button.onclick = async function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      var url = originalAsset(button.closest('[data-url]').getAttribute('data-url'));
+      if (!url) return;
+      if (button.dataset.source === 'open') {
+        await bgSend('open-url', { url: url });
+      } else {
+        try {
+          await navigator.clipboard.writeText(url);
+          button.textContent = '已复制';
+          setTimeout(function () { button.textContent = '复制'; }, 1500);
+        } catch (err) {
+          window.prompt('请复制 GitHub 原始地址', url);
+        }
+      }
+    };
   });
 }

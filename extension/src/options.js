@@ -45,11 +45,16 @@
 
   function fill(s) {
     $('subfolder').checked = !!s.subfolder;
+    $('verify').checked = s.verify !== false;
+    $('projectInfo').checked = s.projectInfo !== false;
     $('concurrency').value = String(s.concurrency || 2);
     $('autoProbe').checked = !!s.autoProbe;
     $('maxRetries').value = String(s.maxRetries || 4);
     $('notify').checked = !!s.notify;
+    $('notifyUpdate').checked = s.notifyUpdate !== false;
     $('segEnabled').checked = s.segEnabled !== false;
+    $('smartPeak').checked = s.smartPeak !== false;
+    $('diskSegments').checked = s.diskSegments !== false;
     $('threads').value = String(s.threads || 4);
     $('segMaxMB').value = String(s.segMaxMB || 512);
     $('lowSpeedKB').value = String(s.lowSpeedKB || 40);
@@ -85,11 +90,16 @@
     var ok = await ensureHostPermission(extra);
     var s = await saveSettings({
       subfolder: $('subfolder').checked,
+      verify: $('verify').checked,
+      projectInfo: $('projectInfo').checked,
       concurrency: parseInt($('concurrency').value, 10) || 2,
       autoProbe: $('autoProbe').checked,
       maxRetries: parseInt($('maxRetries').value, 10) || 4,
       notify: $('notify').checked,
+      notifyUpdate: $('notifyUpdate').checked,
       segEnabled: $('segEnabled').checked,
+      smartPeak: $('smartPeak').checked,
+      diskSegments: $('diskSegments').checked,
       threads: parseInt($('threads').value, 10) || 4,
       segMaxMB: parseInt($('segMaxMB').value, 10) || 512,
       lowSpeedKB: parseInt($('lowSpeedKB').value, 10) || 40,
@@ -113,7 +123,7 @@
     setTimeout(function () { tip.textContent = ''; }, 2000);
   }
 
-  /* 检查扩展自身的更新：只认 ext-v 开头的标签，避免把桌面版 exe 当成扩展新版。
+  /* 检查扩展自身的更新：按扩展安装包版本识别，也兼容旧的 ext-v 标签。
    * 走后台查而不是页面自己 fetch：后台有多通道（直连 + 镜像）兜底，
    * 国内直连 api.github.com 经常直接超时，页面自己 fetch 就永远「检测失败」。 */
   async function checkUpdate() {
@@ -125,7 +135,7 @@
       if (!r || r.error) throw new Error((r && r.error) || '后台没响应');
       if (!r.tag) throw new Error('Release 里还没有扩展版本');
       if (r.hasUpdate) {
-        el.innerHTML = '发现新版 ' + r.tag + '（当前 v' + r.cur + '），' +
+        el.innerHTML = '发现新版 v' + r.ver + '（当前 v' + r.cur + '），' +
           '<a href="' + (r.site || r.url) + '" target="_blank" rel="noreferrer">前往下载</a>';
         el.style.color = '#B0241C';
       } else {

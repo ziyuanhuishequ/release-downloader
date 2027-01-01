@@ -38,6 +38,88 @@ function mimeOf(name) {
   'use strict';
 
   var jobs = new Map();
+  var pendingFiles = new Map(); // Blob URL -> OPFS 目录，浏览器落盘后才回收
+  var MIB = 1024 * 1024;
+
+  function diskName(id) {
+    if (!/^t[a-z0-9]{5,40}$/.test(id)) throw Error('任务编号无效');
+    return 'ghdl-v1-' + id;
+  }
+
+  async function discard(id) {
+    try {
+      var root = await navigator.storage.getDirectory();
+      await root.removeEntry(diskName(id), {recursive:true});
+    } catch (e) {}
+  }
+
+  // OPFS 中每个块单独提交，关闭成功后才计入可恢复进度。
+  async function openDisk(job) {
+    var root = await navigator.storage.getDirectory();
+    var dir = await root.getDirectoryHandle(diskName(job.id), {create:true});
+    for await (var entry of dir.values()) {
+      if (entry.kind !== 'file' || !/^p[0-9]+$/.test(entry.name)) continue;
+      var part = job.parts[Number(entry.name.slice(1))];
+      if (!part) continue;
+      var file = await entry.getFile();
+      if (file.size !== part.need) continue;
+      part.file = file;
+      part.got = part.need;
+      job.received += file.size;
+    }
+    job.committed = job.received;
+    if (navigator.storage.estimate) {
+      var quota = await navigator.storage.estimate();
+      if (quota.quota && quota.quota - (quota.usage || 0) < job.total - job.received) {
+        throw Error('暂存空间不足，请清理磁盘后继续');
+      }
+    }
+    job.dir = dir;
+    flush(job);
+  }
+
+  async function commitPart(job, part) {
+    var handle = await job.dir.getFileHandle('p' + part.i, {create:true});
+    var writer = await handle.createWritable();
+    try {
+      await writer.write(new Blob(part.chunks));
+      await writer.close();
+    } catch (e) {
+      try { await writer.abort(); } catch (_) {}
+      throw e;
+    }
+    part.file = await handle.getFile();
+    if (part.file.size !== part.need) throw Error('磁盘分片写入不完整');
+    part.chunks = [];
+    job.committed += part.need;
+    flush(job);
+  }
+
+  // 限制同时跑的任务数。尚未分派的块由空闲连接领取。
+  async function drain(job) {
+    var cursor = 0;
+    async function worker() {
+      while (!job.aborted && cursor < job.parts.length) {
+        var part = job.parts[cursor++];
+        if (part.file) continue;
+        if (part.i >= job.parallel) part.wantLane = -1;
+        await fetchPart(job, part);
+        if (job.aborted) return;
+        if (job.disk) {
+          try { await commitPart(job, part); }
+          catch (e) { e.diskFailure = true; throw e; }
+        }
+      }
+    }
+    var workers = Array.from({length:job.parallel}, worker);
+    try { await Promise.all(workers); }
+    finally {
+      if (job.aborted && job.disk) {
+        await Promise.allSettled(workers);
+        await discard(job.id);
+      }
+    }
+  }
 
   var PART_MIN = 512 * 1024;      // 每片最小 512KB，太碎了握手开销占大头
   var PART_MAX = 20;              // 最多切几片
@@ -46,7 +128,8 @@ function mimeOf(name) {
   var TICK_MS = 1500;             // 调度器节拍：越快发现掉队，越早把带宽抢回来
   var MOVE_AFTER_MS = 1800;       // 一片至少跑这么久才允许被迁走，避免来回抖
   var MOVE_MAX = 6;               // 单片最多迁移次数
-  var STALL_MS = 6000;            // 这么久没有新字节 → 换线
+  var STALL_MS = 15000;           // 首包与传输空闲都允许 15 秒，和客户端读取超时一致
+  var RETRY_DELAYS = [10000, 30000];
   var LANE_DEAD_FAILS = 3;        // 同一线路连续失败几次就判死
   var LANE_DEAD_MS = 90000;       // 判死后冷却多久（线路池由后台轮换）
   var PART_OK_BPS = 320 * 1024;   // 单片的绝对速度门槛，够快就不折腾
@@ -128,6 +211,7 @@ function mimeOf(name) {
   /* 片数：每片约 1MB 起步，但不超过「线路数 × 每线并发」，多出来的片只会排队。
    * 片多一点对尾巴更友好：最后剩几 MB 时不会被一片 30MB 的大块拖住。 */
   function partCount(total, lanes, conc) {
+    if (total >= 32 * MIB) return Math.ceil(total / (total > 1024 * MIB ? 8 * MIB : 2 * MIB));
     var cap = Math.min(PART_MAX, Math.max(4, lanes * conc));
     var want = Math.ceil(total / (1024 * 1024));
     var n = Math.max(1, Math.min(cap, want));
@@ -226,10 +310,11 @@ function mimeOf(name) {
    * 没有参照就会把最慢的那条当成基准，于是永远不触发换线（实测卡到 28 秒）。 */
   function laneScore(job, lane) {
     if (lane.active > 0 && (lane.bps || 0) > 0) return lane.bps;
-    var best = 0;
+    // 刚接手的备用线只按这次连接计速，不能把之前等待坏线路的时间算进去。
+    var best = Date.now() - (lane.lastSuccess || 0) < 20000 ? lane.lastBps || 0 : 0;
     for (var i = 0; i < job.parts.length; i++) {
       var p = job.parts[i];
-      if (p.lane !== lane.i || !p.doneAt) continue;
+      if (p.doneLane !== lane || !p.doneAt) continue;
       if (Date.now() - p.doneAt > 20000) continue;
       if ((p.doneBps || 0) > best) best = p.doneBps;
     }
@@ -284,6 +369,7 @@ function mimeOf(name) {
         if (topLane.active >= topLane.max) break;
         var v = slowestPartOn(job, l, null);
         if (!v || now - (v.startedAt || 0) < MOVE_AFTER_MS) continue;
+        if (!v.bps && !topLane.lastSuccess && now - v.lastByteAt < STALL_MS) continue;
         movePart(job, v, topLane.i);
         break;
       }
@@ -310,21 +396,9 @@ function mimeOf(name) {
         var q = job.parts[k];
         if (q.curLane && q.got < q.need) q.curLane.bps += q.bps || 0;
       }
-      /* 全线都慢（总吞吐不到 200KB/s）时，把每线连接数一路顶到浏览器上限 6。
-       * 镜像按「每条连接」限速时，这是唯一还能榨的余量；一旦跑起来就不再往上加，
-       * 免得正常线路被多余的排队连接拖累。 */
-      if (job.perLane < LANE_MAX_CONC && (job.speed || 0) > 0 && job.speed < 200 * 1024) {
-        job.slowTicks = (job.slowTicks || 0) + 1;
-        if (job.slowTicks >= 4) {
-          job.perLane++;
-          job.slowTicks = 0;
-          for (var v = 0; v < job.lanes.length; v++) {
-            if (job.lanes[v].max < job.perLane) job.lanes[v].max = job.perLane;
-          }
-        }
-      } else {
-        job.slowTicks = 0;
-      }
+      // 没有数据时仍同步队列，避免把上一次的下载速度显示成当前速度。
+      if (now - (job.lastReport || job.startedAt) > 3000) flush(job);
+      if (job.retryAt) return;
       rebalance(job);
     }, TICK_MS);
   }
@@ -346,7 +420,9 @@ function mimeOf(name) {
         var p = job.parts[i];
         if (!p.ctrl || p.got >= p.need) continue;
         if (now - (p.lastByteAt || job.startedAt || now) < STALL_MS) continue;
-        movePart(job, p, -1);
+        // 超时必须计入线路失败次数，不能与用户暂停、主动迁移共用无限重试逻辑。
+        p.timeoutCtrl = p.ctrl;
+        p.ctrl.abort();
       }
     });
   }, 2000);
@@ -377,13 +453,15 @@ function mimeOf(name) {
   }
 
   function flush(job) {
+    job.lastReport = Date.now();
     reportSpeed(job);
     post({
       type: 'seg-progress',
       id: job.id,
       received: job.received,
       total: job.total,
-      speed: job.speed || 0,
+      speed: job.speed || 0, committed: job.committed || 0, disk: !!job.dir,
+      verifying: !!job.verifying, retryAt: job.retryAt || 0, held: !!job.held,
       paused: !!job.paused,
       lanes: laneInfo(job)
     });
@@ -396,23 +474,69 @@ function mimeOf(name) {
     return new Promise(function (resolve) { job.waiters.push(resolve); });
   }
 
+  // 只替换已经失效的线路，保留其他线路的请求及每片已经收到的字节。
+  function retireLane(job, lane) {
+    if (job.lanes[lane.i] !== lane) return;
+    lane.deadUntil = Date.now() + LANE_DEAD_MS;
+    while (job.reserves.length) {
+      var next = job.reserves.shift();
+      if (job.lanes.some(function (l) { return l.url === next.url; })) continue;
+      job.lanes[lane.i] = newLane(next, lane.i, Math.min(2, job.perLane));
+      break;
+    }
+    flush(job);
+  }
+
+  // 所有分片共享一个重试时间，防止 20 个请求同时重新握手。
+  function retryParts(job) {
+    job.retryAt = 0;
+    job.starveAt = 0;
+    job.lanes.forEach(function (lane) {
+      lane.fails = lane.deadUntil = 0;
+      lane.max = Math.min(2, lane.max);
+    });
+    job.parts.forEach(function (p) { p.fails = 0; p.avoidLane = -1; });
+    flush(job);
+  }
+
+  function recordLane(job, lane, ok, bytes, ms, first) {
+    var s = job.samples.get(lane.prefix) || {prefix:lane.prefix, bytes:0, ms:0, hits:0, fails:0, first:0};
+    if (ok) { s.bytes += bytes; s.ms += Math.max(50,ms); s.hits++; s.first += first; }
+    else s.fails++;
+    job.samples.set(lane.prefix, s);
+  }
+
   async function fetchPart(job, part) {
     var need = part.need;
     while (part.got < need) {
       if (job.aborted) return;
       if (job.paused) { await waitResume(job); continue; }
+      if (job.retryAt) {
+        var delay = job.retryAt - Date.now();
+        if (delay > 0) { await sleep(Math.min(delay, 500)); continue; }
+        retryParts(job);
+      }
       var lane = pickLane(job, part);
       if (!lane) {
-        /* 所有线路都满了（或都在冷却）。全死光且没有在飞的连接就别干等了，
-         * 直接报错，让后台退回单连接/换池子。 */
+        // 全部不可用时，已有进度的任务留在分片器中等待，避免回退整包重下。
         var alive = 0, flying = 0;
         for (var i = 0; i < job.lanes.length; i++) {
           if (laneAlive(job.lanes[i])) alive++;
           if (job.lanes[i].active > 0) flying++;
         }
-        if (!alive && !flying) throw new Error('所有线路都用不了');
+        if (!alive && !flying) {
+          if (!job.received) throw new Error('所有分片线路均不可用');
+          if (job.retryRound < RETRY_DELAYS.length) {
+            job.retryAt = Date.now() + RETRY_DELAYS[job.retryRound++];
+          } else {
+            job.held = job.paused = true;
+          }
+          job.speed = 0;
+          flush(job);
+          continue;
+        }
         if (!job.starveAt) job.starveAt = Date.now();
-        if (Date.now() - job.starveAt > STARVE_MS) throw new Error('线路一直排不上队');
+        if (!flying && Date.now() - job.starveAt > STARVE_MS) throw new Error('线路一直排不上队');
         await sleep(60);
         continue;
       }
@@ -424,28 +548,41 @@ function mimeOf(name) {
       part.wantLane = -1;
       part.avoidLane = -1;
       part.lastByteAt = Date.now();
-      if (!part.startedAt) part.startedAt = Date.now();
+      part.startedAt = Date.now();
+      var before = part.got;
       var once = new AbortController();
       part.ctrl = once;
       var onAbort = function () { try { once.abort(); } catch (e) {} };
       job.aborts.push(onAbort);
       try {
+        part.firstByte = 0;
         await fetchRange(job, part, part.start + part.got, part.end, once, lane);
         lane.fails = 0;
+        lane.lastSuccess = Date.now();
+        lane.lastBps = (part.got - before) / Math.max(0.15, (lane.lastSuccess - part.startedAt) / 1000);
+        part.doneLane = lane;
+        recordLane(job, lane, true, part.got - before, Date.now() - part.startedAt, part.firstByte);
       } catch (e) {
         if (job.aborted) return;
-        if (!e || e.name !== 'AbortError') {
+        var timeout = part.timeoutCtrl === once;
+        if (!job.paused && (timeout || !e || e.name !== 'AbortError')) {
           // 这条线路真的出错了（网页/404/连接重置）：记一笔，换下一条接着要
+          recordLane(job, lane, false, 0, 0, 0);
           lane.fails++;
-          if (lane.fails >= LANE_DEAD_FAILS) lane.deadUntil = Date.now() + LANE_DEAD_MS;
+          if (timeout || lane.fails >= LANE_DEAD_FAILS) retireLane(job, lane);
           part.fails++;
           part.avoidLane = lane.i;
-          if (part.fails > job.lanes.length * 4) throw e;
+          // 备用线沿用槽位，新线路可以立刻接续这片。
+          if (job.lanes[lane.i] !== lane) {
+            part.wantLane = lane.i;
+            part.avoidLane = -1;
+          }
           part.lastByteAt = Date.now();
         }
       } finally {
         lane.active = Math.max(0, lane.active - 1);
         part.curLane = null;
+        part.timeoutCtrl = null;
         part.ctrl = null;
         var idx = job.aborts.indexOf(onAbort);
         if (idx >= 0) job.aborts.splice(idx, 1);
@@ -476,19 +613,35 @@ function mimeOf(name) {
       try { res.body && res.body.cancel(); } catch (e) {}
       throw new Error('镜像返回的是网页');
     }
+    var range = (res.headers.get('content-range') || '').trim().toLowerCase();
+    var len = res.headers.get('content-length');
+    if (range !== 'bytes ' + start + '-' + end + '/' + job.total ||
+        (len && Number(len) !== end - start + 1)) {
+      try { await res.body.cancel(); } catch (e) {}
+      throw new Error('镜像返回了错误的分片区间');
+    }
     var reader = res.body.getReader();
     var lastFlush = 0;
     try {
       while (true) {
         var r = await reader.read();
-        if (r.done) break;
+        if (r.done) {
+          if (part.got !== part.need) throw new Error('分片提前结束');
+          break;
+        }
         if (job.aborted) {
           try { await reader.cancel(); } catch (e) {}
           return;
         }
+        if (part.got + r.value.byteLength > part.need) {
+          await reader.cancel();
+          throw new Error('分片超出请求区间');
+        }
+        if (!part.firstByte) part.firstByte = Math.max(1,Date.now() - part.startedAt);
         part.chunks.push(r.value);
         part.got += r.value.byteLength;
         job.received += r.value.byteLength;
+        job.starveAt = 0;
         part.lastByteAt = Date.now();
         var now = part.lastByteAt;
         if (now - lastFlush > 400) { lastFlush = now; flush(job); }
@@ -513,8 +666,65 @@ function mimeOf(name) {
     }
   }
 
+  // 单连接也要校验同一份数据。浏览器负责 Blob 暂存，避免把大文件读成一个 ArrayBuffer。
+  async function wholeFile(job) {
+    job.total = job.size;
+    var res = await fetch(job.lanes[0].url, { cache: 'no-store', signal: job.ctrl.signal });
+    if (res.status !== 200 || isHtml(res) || !res.body) throw new Error('线路没有返回完整文件');
+    var size = Number(res.headers.get('content-length'));
+    if (!job.total) job.total = size || 0;
+    if (size && size !== job.total) throw new Error('文件长度与发布信息不符');
+    var last = 0;
+    var stream = res.body.pipeThrough(new TransformStream({
+      transform: async function (chunk, controller) {
+        if (job.paused) await waitResume(job);
+        if (job.aborted) throw new Error('已取消');
+        job.received += chunk.byteLength;
+        if (job.total && job.received > job.total) throw new Error('文件过长');
+        if (Date.now() - last > 400) { last = Date.now(); flush(job); }
+        controller.enqueue(chunk);
+      }
+    }));
+    var blob = await new Response(stream).blob();
+    if (job.total && blob.size !== job.total) throw new Error('文件不完整');
+    job.total = blob.size;
+    return blob.slice(0, blob.size, mimeOf(job.name));
+  }
+
+  async function saveVerified(job, blob) {
+    var hash = '';
+    if (job.digest) {
+      job.verifying = true;
+      job.received = blob.size;
+      flush(job);
+      var ctx = ReleaseHash.sha256.create();
+      for (var pos = 0; pos < blob.size; pos += 1024 * 1024) {
+        if (job.paused) await waitResume(job);
+        if (job.aborted) return;
+        ctx.update(new Uint8Array(await blob.slice(pos, pos + 1024 * 1024).arrayBuffer()));
+        if (Date.now() - (job.lastBeat || 0) > 5000) { job.lastBeat = Date.now(); flush(job); }
+      }
+      hash = Array.from(ctx.digest(), function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+      if (hash !== job.digest) {
+        var err = new Error('SHA-256 不匹配，未保存，请换线重试');
+        err.integrity = true;
+        throw err;
+      }
+    }
+    if (job.paused) await waitResume(job);
+    if (job.aborted) return;
+    var url = URL.createObjectURL(blob);
+    jobs.delete(job.id);
+    if (job.dir) pendingFiles.set(url, job.id);
+    post({ type: 'seg-done', id: job.id, url: url, total: blob.size, hash: hash, samples:Array.from(job.samples.values()) });
+  }
+
   async function run(job) {
     try {
+      if (job.whole) {
+        await saveVerified(job, await wholeFile(job));
+        return;
+      }
       var total = job.size || 0;
       if (!total) {
         /* 首选线路可能刚好挂了：挨个问一遍，别因为第一条拉不到大小就整个任务失败。
@@ -538,26 +748,44 @@ function mimeOf(name) {
       }
       if (job.aborted) return;
       job.total = total;
-      var n = partCount(total, job.lanes.length, job.perLane);
+      var n = job.disk ? Math.ceil(total / (4*MIB)) : partCount(total, job.lanes.length, job.perLane);
+      if (n > 65536) throw Error('文件过大，请使用客户端');
+      job.parallel = Math.min(n, PART_MAX, job.lanes.length * job.perLane);
       job.parts = makeParts(total, n);
       job.startedAt = Date.now();
+      if (job.disk) {
+        try { await openDisk(job); }
+        catch (e) {
+          var failure = Error(e.message || '浏览器不支持磁盘分片');
+          failure.diskFailure = true;
+          throw failure;
+        }
+        if (job.aborted) { await discard(job.id); return; }
+      }
       assignInitial(job);
       startTick(job);
-      await Promise.all(job.parts.map(function (p) { return fetchPart(job, p); }));
+      await drain(job);
       stopTick(job);
       if (job.aborted) return;
-      var blobs = job.parts.map(function (p) { return new Blob(p.chunks); });
+      var blobs = job.parts.map(function (p) {
+        var blob = p.file || new Blob(p.chunks);
+        p.chunks = [];
+        return blob;
+      });
       // blob 必须带类型：不带类型时 Chrome 会当成文本/未知类型，存盘连后缀都补不出来
       var all = new Blob(blobs, { type: mimeOf(job.name) });
       if (all.size !== total) throw new Error('拼装后大小不对');
-      var url = URL.createObjectURL(all);
-      jobs.delete(job.id);
-      post({ type: 'seg-done', id: job.id, url: url, total: total });
+      await saveVerified(job, all);
     } catch (e) {
       stopTick(job);
       if (job.aborted) return;
+      job.aborted = true;
+      job.ctrl.abort();
+      job.aborts.slice().forEach(function (cancel) { cancel(); });
       jobs.delete(job.id);
-      post({ type: 'seg-error', id: job.id, message: (e && e.message) || String(e) });
+      if (job.disk && (e.integrity || !job.committed)) await discard(job.id);
+      post({ type: 'seg-error', id: job.id, samples:Array.from(job.samples.values()), committed:job.committed || 0,
+        diskFailure:!!e.diskFailure, integrity: !!e.integrity, message: (e && e.message) || String(e) });
     }
   }
 
@@ -566,6 +794,8 @@ function mimeOf(name) {
     if (!raw.length) return;
     var perLane = Math.max(2, Math.min(LANE_MAX_CONC, msg.threads || LANE_CONC));
     var job = {
+      whole: !!msg.whole, disk:!!msg.disk, samples:new Map(), committed:0, digest: msg.digest || '',
+      reserves: normLanes({ urls: msg.reserves || [] }), retryRound: 0, retryAt: 0, held: false,
       id: msg.id, name: msg.name || '', size: msg.size || 0, perLane: perLane,
       lanes: raw.map(function (o, i) { return newLane(o, i, perLane); }),
       ctrl: new AbortController(), received: 0, total: 0, speed: 0,
@@ -585,6 +815,7 @@ function mimeOf(name) {
     if (!raw.length) return;
     var perLane = Math.max(2, Math.min(LANE_MAX_CONC, msg.threads || job.perLane || LANE_CONC));
     job.perLane = perLane;
+    job.retryAt = 0;
     job.aborts.slice().forEach(function (fn) { try { fn(); } catch (e) {} });
     job.lanes = raw.map(function (o, i) { return newLane(o, i, perLane); });
     for (var i = 0; i < (job.parts || []).length; i++) {
@@ -624,6 +855,11 @@ function mimeOf(name) {
       var rj = jobs.get(msg.id);
       if (rj && rj.paused) {
         rj.paused = false;
+        if (rj.held || rj.retryAt) {
+          rj.held = false;
+          rj.retryRound = 0;
+          retryParts(rj);
+        }
         rj.lastT = 0;
         rj.lastB = rj.received;
         rj.starveAt = 0;
@@ -634,13 +870,15 @@ function mimeOf(name) {
     } else if (msg.type === 'seg-boost') {
       // 自动提速：把慢掉的分片挪到别的线路去（已有字节全部保留）
       var bj = jobs.get(msg.id);
-      if (bj) {
+      if (bj && !bj.retryAt && !bj.paused) {
+        var slowest = null;
         for (var i = 0; i < (bj.parts || []).length; i++) {
           var bp = bj.parts[i];
-          if (bp.got >= bp.need || !bp.ctrl) continue;
-          if (bp.bps && bp.bps < PART_OK_BPS) movePart(bj, bp, -1);
+          if (bp.got >= bp.need || !bp.ctrl || !bp.bps || bp.bps >= PART_OK_BPS ||
+              Date.now() - bp.startedAt < MOVE_AFTER_MS || bp.moves >= MOVE_MAX) continue;
+          if (!slowest || bp.bps < slowest.bps) slowest = bp;
         }
-        bj.lastT = 0;
+        if (slowest && movePart(bj, slowest, -1)) bj.lastT = 0;
       }
     } else if (msg.type === 'seg-rotate') {
       /* 兼容老消息：指定某条线路，让所有片改走它。
@@ -664,6 +902,20 @@ function mimeOf(name) {
         rj2.lastT = 0;
         rj2.lastB = rj2.received;
       }
+    } else if (msg.type === 'seg-replace') {
+      var job = jobs.get(msg.id);
+      if (!job || job.aborted || job.whole || !job.parts) return false;
+      var next = normLanes(msg)[0];
+      var index = job.lanes.findIndex(function (lane) { return lane.prefix === msg.old; });
+      if (!next || index < 0 || job.lanes.some(function (lane) { return lane.url === next.url; })) return false;
+      var old = job.lanes[index];
+      job.lanes[index] = newLane(next, index, job.perLane);
+      job.parts.forEach(function (part) {
+        if (part.curLane === old && part.ctrl) {
+          part.wantLane = index;
+          part.ctrl.abort();
+        }
+      });
     } else if (msg.type === 'seg-rebuild') {
       rebuildLanes(msg);
     } else if (msg.type === 'seg-abort') {
@@ -671,13 +923,21 @@ function mimeOf(name) {
       if (j) {
         j.aborted = true;
         stopTick(j);
+        j.aborts.slice().forEach(function (cancel) { cancel(); });
         try { j.ctrl.abort(); } catch (e) {}
         var w = j.waiters;          // 暂停中又被取消：把等待中的分片叫醒，让它们自己退出
         j.waiters = [];
         w.forEach(function (fn) { try { fn(); } catch (e) {} });
         jobs.delete(msg.id);
+        if (j.disk) discard(j.id);
       }
+    } else if (msg.type === 'seg-discard') {
+      discard(msg.id);
     } else if (msg.type === 'seg-revoke') {
+      if (pendingFiles.has(msg.url)) {
+        if (!msg.keep) discard(pendingFiles.get(msg.url));
+        pendingFiles.delete(msg.url);
+      }
       try { URL.revokeObjectURL(msg.url); } catch (e) {}
     }
     return false;
@@ -685,6 +945,14 @@ function mimeOf(name) {
 
   chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
     if (!msg || msg.target !== 'offscreen') return false;
+    if (msg.type === 'seg-state') {
+      // 后台服务重启时只回传状态。分片和文件内容始终留在当前文档。
+      respond(Array.from(jobs.values(), function (j) {
+        return { id: j.id, received: j.received, paused: j.paused, held: j.held,
+          retryAt: j.retryAt, verifying: !!j.verifying };
+      }));
+      return false;
+    }
     return handleMsg(msg);
   });
 

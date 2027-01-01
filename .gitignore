@@ -38,6 +38,7 @@ Thumbs.db
 /_cprof/
 
 # 本地测试依赖（tools/test_dom.mjs 需要 jsdom：npm i jsdom --no-save）
+/output/playwright/
 /node_modules/
 /package.json
 /package-lock.json

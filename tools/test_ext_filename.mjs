@@ -6,7 +6,7 @@
  *
  * 这里验证三件事：
  *   1. 我们自己注册了 onDeterminingFilename，能把自己的文件名抢回来；
- *   2. 别人的下载原样放行，不去干扰（suggest 回浏览器给的名字）；
+ *   2. 别人的下载原样放行，不去干扰（不提交文件名建议）；
  *   3. blob 按后缀给对 MIME，路径没扩展名时自动补。
  */
 import vm from 'node:vm';
@@ -41,7 +41,7 @@ const chromeApi = {
     lastError: null, id: 'selfext',
     onMessage: { addListener: noop }, onInstalled: { addListener: noop },
     onStartup: { addListener: noop }, onSuspend: { addListener: noop },
-    getManifest: () => ({ version: '1.6.2' }),
+    getManifest: () => ({ version: '1.9.0' }),
     getURL: (p) => 'chrome-extension://selfext/' + p,
     sendMessage: noop, openOptionsPage: noop, getPlatformInfo: noop
   },
@@ -122,7 +122,7 @@ if (!fatal) {
 
   ctx.markOurDownload('https://ghfast.top/https://github.com/o/r/releases/download/t/file.zip',
     'r/Windows/file.zip', 'overwrite');
-  const s2 = fire({ id: 2, url: 'https://ghfast.top/https://github.com/o/r/releases/download/t/file.zip', filename: 'file.zip' });
+  const s2 = fire({ id: 2, byExtensionId: 'selfext', url: 'https://ghfast.top/https://github.com/o/r/releases/download/t/file.zip', filename: 'file.zip' });
   ok('直连下载也带归档路径', s2 && s2.filename === 'r/Windows/file.zip', JSON.stringify(s2));
   ok('重试时用 overwrite', s2 && s2.conflictAction === 'overwrite', JSON.stringify(s2));
 
@@ -135,8 +135,8 @@ if (!fatal) {
 console.log('\n[4] 别人的下载：原样放行');
 if (!fatal) {
   const s4 = fire({ id: 3, url: 'https://example.com/some/other-file.pdf', filename: 'other-file.pdf' });
-  ok('不抢别人的文件名', s4 && s4.filename === 'other-file.pdf', JSON.stringify(s4));
-  ok('不加 conflictAction 干预', s4 && s4.conflictAction === undefined, JSON.stringify(s4));
+  ok('不抢别人的文件名', !s4, JSON.stringify(s4));
+  ok('不加 conflictAction 干预', s4 === undefined, JSON.stringify(s4));
 }
 
 console.log('\n[5] blob 的 MIME（后缀兜底）');
@@ -170,7 +170,7 @@ console.log('\n[6] 源码接线');
   ok('拼 blob 用 mimeOf(job.name)', /new Blob\(blobs,\s*\{\s*type:\s*mimeOf\(job\.name\)/.test(off));
   ok('两处下载都用 pathWithExt', (bg.match(/filename:\s*(dlName|wantName)/g) || []).length === 2,
     JSON.stringify(bg.match(/filename:\s*\w+/g)));
-  ok('清单版本已升到 1.6.2', JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8')).version === '1.6.2');
+  ok('清单版本已升到 1.9.0', JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8')).version === '1.9.0');
 }
 
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');

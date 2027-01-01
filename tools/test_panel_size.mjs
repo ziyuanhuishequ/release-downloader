@@ -106,7 +106,7 @@ ok('安卓装进 KuroCat/Android/', byName['KuroCat-v5.1.3-android.apk'] === 'Ku
 ok('macOS 装进 KuroCat/macOS/', byName['KuroCat-v5.1.3-macos-universal.dmg'] === 'KuroCat/macOS/KuroCat-v5.1.3-macos-universal.dmg',
   byName['KuroCat-v5.1.3-macos-universal.dmg']);
 ok('不再有 GitHub/owner/repo/tag 四级目录', items.every((it) => !/^GitHub\//.test(it.path || '')), JSON.stringify(byName));
-ok('体积一起带给后台（不用重新探）', items.every((it) => it.size > 4 * 1024 * 1024), JSON.stringify(items.map((i) => i.size)));
+ok('DOM 近似体积只用于显示，传递完整摘要并重新探测字节数', items.every((it) => !it.size && /^sha256:[a-f0-9]{64}$/i.test(it.digest)), JSON.stringify(items.map((i) => i.size)));
 
 console.log('\n' + (fail ? '❌ ' : '✅ ') + 'pass ' + pass + ' / fail ' + fail);
 w.close();

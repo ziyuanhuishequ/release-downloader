@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+mod integrity;
+mod accelerate;
 use serde_json::Value;
 
 const APP_NAME: &str = "GitHub Release 下载整理工具";
@@ -377,6 +379,7 @@ fn refresh_pool(force: bool) -> PoolInfo {
 
 #[derive(Clone, Default)]
 struct RouteStat {
+    first_ms: u64,
     ok: u32,
     fail: u32,
     sum: f64,
@@ -406,6 +409,7 @@ fn load_stats() -> std::collections::HashMap<String, RouteStat> {
             out.insert(
                 k.clone(),
                 RouteStat {
+                    first_ms: s["first_ms"].as_u64().unwrap_or(0),
                     ok: s.get("ok").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     fail: s.get("fail").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     sum: s.get("sum").and_then(|x| x.as_f64()).unwrap_or(0.0),
@@ -424,7 +428,7 @@ fn save_stats(map: &std::collections::HashMap<String, RouteStat>) {
     for (k, s) in map {
         obj.insert(
             k.clone(),
-            serde_json::json!({ "ok": s.ok, "fail": s.fail, "sum": s.sum, "last": s.last, "streak": s.streak }),
+            serde_json::json!({ "first_ms":s.first_ms, "ok": s.ok, "fail": s.fail, "sum": s.sum, "last": s.last, "streak": s.streak }),
         );
     }
     let _ = std::fs::write(
@@ -446,9 +450,7 @@ fn note_route(prefix: &str, ok: bool, bps: f64) {
         e.streak += 1;
     }
     e.last = now_secs();
-    let snapshot = m.clone();
-    drop(m);
-    save_stats(&snapshot);
+    save_stats(&m);
 }
 
 /// 速度 × 成功率；没有历史数据返回 -1（排在有数据的后面）
@@ -479,6 +481,9 @@ fn route_cooling(prefix: &str) -> bool {
 #[derive(Clone)]
 #[allow(dead_code)] // tag / arch 暂时只在扫描阶段用到，留着方便以后做版本区分
 struct Row {
+    digest: String,
+    verify: bool,
+    intro: String,
     repo: String,
     tag: String,
     asset: String,
@@ -719,7 +724,7 @@ fn api_json(ag: &ureq::Agent, path: &str, token: &str) -> Result<Value, String> 
     for base in API_BASES {
         let url = format!("{}{}", base, path);
         let mut req = ag.get(&url).set("Accept", "application/vnd.github+json");
-        if !token.is_empty() {
+        if base == API_BASES[0] && !token.is_empty() {
             req = req.set("Authorization", &format!("Bearer {}", token));
         }
         match req.call() {
@@ -759,37 +764,15 @@ fn dl_agent() -> ureq::Agent {
         .build()
 }
 
-/// 分片卡的判定：连续这么久没有明显进展就换条连接重来
-const STALL_SECS: u64 = 10;
-/// 这段时间内至少要下这么多，低于它按「卡住」处理
-const STALL_MIN_BYTES: u64 = 48 * 1024;
-
 /// FileProg.note 里只放标记，文案由界面按标记去取
 const NOTE_SWITCH: &str = "switch";
 const NOTE_BOOST: &str = "boost";
 
-/// 换线路时给用户看的完整解释（悬停用）
-const NOTE_RECONNECT: &str = "这条连接被 GitHub 限速了，先断开、换一条线路重连，一般 5~15 秒恢复。\n\
-换线路是正常现象，已下好的部分不会重下，换到快的线路后速度会明显提升，请放心。\n\
-等得着急的话：点「停止」再点「开始下载」，程序会从断点接着下，相当于立刻强制重连一次。";
-/// 自动「暂停→继续」提速的说明（悬停用）
-const NOTE_BOOST_TIP: &str = "软件发现网速变慢了，正在自动断开并重新连接，效果和手动「暂停一下再继续」一样，\
-通常 1~3 秒就恢复。\n\
-已下载的部分不会重下，重新连上后速度往往能翻好几倍，这是 GitHub 单连接限速导致的，属正常现象，请放心。";
-/// 底部状态栏一行：正在换线路
-const NOTE_SHORT_SWITCH: &str =
-    "换线路中（正常，会更快）· 想快点可「停止」再「开始」";
-/// 底部状态栏一行：正在自动重启提速
-const NOTE_SHORT_BOOST: &str = "正在自动重启连接提速（1~3 秒），已下好的不会重下，请放心";
-/// 底部状态栏一行：兜底（刚开始连/没网速但还没触发换线）
-const NOTE_SHORT: &str = "连接卡顿，正在自动重连（约 5~15 秒），请稍候";
-
-fn route_url(routes: &[(String, String)], i: usize, base: &str) -> String {
-    match routes.get(i % routes.len().max(1)) {
-        Some((_, prefix)) => format!("{}{}", prefix, base),
-        None => base.to_string(),
-    }
-}
+const NOTE_RECONNECT: &str = "正在把慢分片转到其他线路，已收到的数据会保留。\n如果所有线路都繁忙，可停止任务，稍后点「开始下载」续传。";
+const NOTE_BOOST_TIP: &str = "速度持续下降，正在尝试重连一个慢分片。其他连接继续下载。";
+const NOTE_SHORT_SWITCH: &str = "正在切换慢分片的线路 · 若持续拥堵，可停止后错峰续传";
+const NOTE_SHORT_BOOST: &str = "正在重连慢分片，其他连接继续下载";
+const NOTE_SHORT: &str = "正在等待数据 · 若持续无速度，可停止后错峰续传";
 
 fn normalize_repo(text: &str) -> String {
     let mut s = text.trim().trim_end_matches('/').to_string();
@@ -858,6 +841,13 @@ fn scan_repos(
             }
         };
 
+        let intro = agent(3)
+            .get(&format!("https://api.github.com/repos/{}", repo))
+            .call()
+            .ok()
+            .and_then(|r| r.into_json::<Value>().ok())
+            .and_then(|v| v["description"].as_str().map(str::to_owned))
+            .unwrap_or_default();
         let mut count = 0usize;
         for (rel_idx, rel) in arr.iter().enumerate() {
             if rel["draft"].as_bool().unwrap_or(false) {
@@ -882,6 +872,11 @@ fn scan_repos(
                     }
                     let (platform, folder, arch) = classify(name);
                     batch.push(Row {
+                        digest: integrity::digest(a["digest"].as_str().unwrap_or("")),
+                        verify: true,
+                        intro: if intro.is_empty() {
+                            rel["body"].as_str().unwrap_or("").chars().take(600).collect()
+                        } else { intro.clone() },
                         repo: repo.clone(),
                         tag: tag.clone(),
                         asset: name.to_string(),
@@ -1090,7 +1085,7 @@ fn summarize_failure(errs: &[(String, String)]) -> String {
         .filter(|(_, e)| e.contains("404") || e.contains("410"))
         .count();
     if tmo == n {
-        "所有线路都超时（HTTP 504）· 网络受限或镜像临时故障，稍后再点「开始下载」可续传".into()
+        "线路超时或暂不可用，可暂停其他下载，稍后点「开始下载」续传".into()
     } else if nf == n {
         "所有线路都返回 404 · 该文件可能已被作者删除".into()
     } else if let Some((name, e)) = errs.last() {
@@ -1188,6 +1183,10 @@ fn fake_prog(kind: &str) -> Arc<Mutex<Vec<FileProg>>> {
 /// 一份未完成任务的身份信息，存成 <目标文件>.part.meta
 #[derive(Clone, Default)]
 struct Meta {
+    blocks: u64,
+    digest: String,
+    tag: String,
+    intro: String,
     repo: String,
     folder: String,
     asset: String,
@@ -1200,12 +1199,18 @@ fn meta_path(dir: &PathBuf, target: &str) -> PathBuf {
     dir.join(format!("{}{}", target, META_EXT))
 }
 
-fn write_meta(dir: &PathBuf, row: &Row) {
+fn write_meta(dir: &PathBuf, row: &Row) -> std::io::Result<()> {
+    let path = meta_path(dir, &row.target);
+    let blocks = if part_bytes(dir, &row.target) > 0 {
+        read_meta(&path).map(|m|m.blocks).filter(|&n|n>0)
+            .unwrap_or_else(|| accelerate::count(row.size,true))
+    } else { accelerate::count(row.size,false) };
     let body = format!(
-        "v=1\nrepo={}\nfolder={}\nasset={}\ntarget={}\nsize={}\nurl={}\n",
+        "v=3\nblocks={blocks}\ndigest={}\ntag={}\nintro={}\nrepo={}\nfolder={}\nasset={}\ntarget={}\nsize={}\nurl={}\n",
+        row.digest, row.tag, serde_json::json!(row.intro),
         row.repo, row.folder, row.asset, row.target, row.size, row.url
     );
-    let _ = std::fs::write(meta_path(dir, &row.target), body);
+    std::fs::write(path, body)
 }
 
 fn read_meta(path: &PathBuf) -> Option<Meta> {
@@ -1216,6 +1221,10 @@ fn read_meta(path: &PathBuf) -> Option<Meta> {
             continue;
         };
         match k {
+            "blocks" => m.blocks = v.parse().unwrap_or(0),
+            "digest" => m.digest = integrity::digest(v),
+            "tag" => m.tag = v.to_string(),
+            "intro" => m.intro = serde_json::from_str(v).unwrap_or_default(),
             "repo" => m.repo = v.to_string(),
             "folder" => m.folder = v.to_string(),
             "asset" => m.asset = v.to_string(),
@@ -1272,7 +1281,7 @@ fn clear_parts(dir: &PathBuf, target: &str) {
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with(&prefix) && !name.ends_with(".meta") {
+        if name.strip_prefix(&prefix).is_some_and(|tail|tail.chars().all(|c|c.is_ascii_digit())) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -1341,382 +1350,8 @@ fn download_segmented(
     cancel: &Arc<AtomicBool>,
     dead_routes: &Arc<Mutex<Vec<String>>>,
 ) -> Result<u64, String> {
-    let segs: u64 = if size >= 16 * 1024 * 1024 {
-        8
-    } else if size >= 6 * 1024 * 1024 {
-        6
-    } else if size >= 2 * 1024 * 1024 {
-        4
-    } else {
-        1
-    };
-    if segs <= 1 {
-        return Err("RANGE_SKIP".to_string());
-    }
-
-    let counter = Arc::new(AtomicU64::new(0));
-    let unsupported = Arc::new(AtomicBool::new(false));
-    let broken = Arc::new(AtomicBool::new(false));
-    // 连续撞上多条死线路 → 分片阶段放弃，交给上层决定（通常是回退单连接或直接报超时）
-    let dead_all = Arc::new(AtomicBool::new(false));
-    // 每段下到哪了 + 「请重连」信号。用来揪出被限速拖后腿的段：
-    // 一条连接被运营商/GitHub 单连接限速时不会报错，就是慢慢爬，
-    // 光看「有没有数据」发现不了，得跟同伴比才知道它是在爬。
-    let seg_done: Arc<Vec<AtomicU64>> = Arc::new((0..segs).map(|_| AtomicU64::new(0)).collect());
-    let kick: Arc<Vec<AtomicBool>> = Arc::new((0..segs).map(|_| AtomicBool::new(false)).collect());
-    let kick_cnt: Arc<Vec<AtomicU64>> = Arc::new((0..segs).map(|_| AtomicU64::new(0)).collect());
-    // 「整体重连」代际计数：主线程 +1，所有分片线程看到变了就断开重连。
-    // 这就是用户手动「暂停→继续」的自动版——涨号后全部连接重新握手，
-    // 往往能落在一个更快的 CDN 节点上，速度立刻回升。
-    let boost = Arc::new(AtomicU64::new(0));
-    let per = size / segs;
-    let mut handles = Vec::new();
-    let routes = Arc::new(routes.to_vec());
-    let base = Arc::new(base_url.to_string());
-
-    for i in 0..segs {
-        let start = i * per;
-        let end = if i + 1 == segs {
-            size - 1
-        } else {
-            (i + 1) * per - 1
-        };
-        let seg_path = dir.join(format!("{}.part{}", target, i));
-        let expect = end - start + 1;
-        let have = std::fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0);
-        counter.fetch_add(have.min(expect), Ordering::SeqCst);
-        seg_done[i as usize].store(have.min(expect), Ordering::SeqCst);
-
-        let counter2 = counter.clone();
-        let cancel2 = cancel.clone();
-        let unsupported2 = unsupported.clone();
-        let broken2 = broken.clone();
-        let dead_all2 = dead_all.clone();
-        let routes2 = routes.clone();
-        let base2 = base.clone();
-        let sd2 = seg_done.clone();
-        let kick2 = kick.clone();
-        let boost2 = boost.clone();
-        let dead2 = dead_routes.clone();
-        let si = i as usize;
-
-        handles.push(std::thread::spawn(move || {
-            // 一条连接被限速/挂死时，换下一条线路往往能立刻恢复，
-            // 所以每次重试都往后挪一条线路，而不是死磕同一条。
-            let mut route = route0;
-            let mut fails: u32 = 0;
-            // 连续撞上「线路级错误」（504/502 之类）的次数：连续 3 条线路都这样，
-            // 说明这一轮基本没戏了，别让 8 个分片各自把整轮线路再试一遍。
-            let mut dead_fails: u32 = 0;
-            loop {
-                if cancel2.load(Ordering::SeqCst) {
-                    return;
-                }
-                kick2[si].store(false, Ordering::SeqCst);
-                // 建连前记下代际，这样「刚建连就被要求重启」也能识别出来
-                let gen_seen = boost2.load(Ordering::SeqCst);
-                let have = std::fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0);
-                // 以磁盘上的真实进度为准，避免被踢时少算/多算
-                sd2[si].store(have.min(expect), Ordering::SeqCst);
-                if have >= expect {
-                    // 断点比预期还长（上次合并出过错）→ 截到该分片的正常长度
-                    if have > expect {
-                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&seg_path) {
-                            let _ = f.set_len(expect);
-                        }
-                    }
-                    return;
-                }
-                if fails >= 8 {
-                    broken2.store(true, Ordering::SeqCst);
-                    return;
-                }
-                let url = route_url(&routes2, route, &base2);
-                let from = start + have;
-                let ag = dl_agent();
-                let resp = ag
-                    .get(&url)
-                    .set("Range", &format!("bytes={}-{}", from, end))
-                    .call();
-
-                let resp = match resp {
-                    Ok(r) => r,
-                    // 416 = 我要的区间服务器认为不存在（文件比预想的小）：
-                    // 继续重试只会无限循环，直接标坏，让上层给出明确错误
-                    Err(ureq::Error::Status(416, _)) => {
-                        broken2.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    Err(ureq::Error::Status(code, _)) if route_dead(code) => {
-                        // 线路自己挂了（504 等）：拉黑，换下一条；连续三条都这样就直接收工
-                        if let Some((rname, _)) = routes2.get(route % routes2.len().max(1)) {
-                            if let Ok(mut d) = dead2.lock() {
-                                if !d.iter().any(|x| x == rname) {
-                                    d.push(rname.clone());
-                                }
-                            }
-                        }
-                        dead_fails += 1;
-                        if dead_fails >= 3 {
-                            dead_all2.store(true, Ordering::SeqCst);
-                            return;
-                        }
-                        fails += 1;
-                        route += 1;
-                        std::thread::sleep(Duration::from_millis(200));
-                        continue;
-                    }
-                    Err(_) => {
-                        fails += 1;
-                        route += 1;
-                        std::thread::sleep(Duration::from_millis(300 + fails as u64 * 200));
-                        continue;
-                    }
-                };
-                // 服务端不支持分段（返回 200 整包）
-                if resp.status() != 206 {
-                    // 主线路就不支持 → 整个文件回退单连接；换线后的线路不支持 → 只换下一条
-                    if route == route0 {
-                        unsupported2.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    fails += 1;
-                    route += 1;
-                    continue;
-                }
-                let mut f = match std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&seg_path)
-                {
-                    Ok(f) => f,
-                    Err(_) => {
-                        broken2.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                };
-                let mut reader = resp.into_reader();
-                let mut buf = vec![0u8; 256 * 1024];
-                let mut clean = false;
-                let mut restarted = false;
-                // 本次连接读到的字节数，用来判断这条连接是不是「在爬」
-                let mut conn: u64 = 0;
-                let mut mark: u64 = 0;
-                let mut mark_t = Instant::now();
-                loop {
-                    if cancel2.load(Ordering::SeqCst) {
-                        let _ = f.flush();
-                        return;
-                    }
-                    match reader.read(&mut buf) {
-                        Ok(0) => {
-                            clean = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            if f.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                            conn += n as u64;
-                            counter2.fetch_add(n as u64, Ordering::SeqCst);
-                            sd2[si].fetch_add(n as u64, Ordering::SeqCst);
-                            // 比同伴慢太多，被判为拖后腿 → 断开换连接
-                            if kick2[si].load(Ordering::SeqCst) {
-                                break;
-                            }
-                            // 整体重连信号：和用户手动「暂停→继续」一个效果
-                            if boost2.load(Ordering::SeqCst) != gen_seen {
-                                restarted = true;
-                                break;
-                            }
-                            // 爬行检测：STALL_SECS 内没下够 STALL_MIN_BYTES 就换连接
-                            if mark_t.elapsed().as_secs() >= STALL_SECS {
-                                if conn - mark < STALL_MIN_BYTES {
-                                    break;
-                                }
-                                mark = conn;
-                                mark_t = Instant::now();
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let _ = f.flush();
-                drop(f);
-                if clean {
-                    return;
-                }
-                // 主动重启不算失败：不清零次数、不长退避，歇一下立刻从断点重连。
-                // 注意这里**不换线路**——「重启提速」的本意是同一地址重新握手，
-                // 落到更快的 CDN 节点；以前顺手 route += 1，8 个分片各换一条，
-                // 一次提速就把整条线路池搅一遍，用户看到的就是「疯狂换线路」。
-                if restarted {
-                    std::thread::sleep(Duration::from_millis(120));
-                    continue;
-                }
-                fails += 1;
-                route += 1;
-                std::thread::sleep(Duration::from_millis(300 + fails as u64 * 200));
-            }
-        }));
-    }
-
-    // 每段应下的长度，用于判断「还剩多少没下」
-    let seg_len: Vec<u64> = (0..segs)
-        .map(|i| {
-            let start = i * per;
-            let end = if i + 1 == segs {
-                size - 1
-            } else {
-                (i + 1) * per - 1
-            };
-            end - start + 1
-        })
-        .collect();
-    let mut last_seg: Vec<u64> = (0..segs as usize)
-        .map(|i| seg_done[i].load(Ordering::SeqCst))
-        .collect();
-    let mut last_check = Instant::now();
-
-    // ---- 自动「暂停→继续」的状态
-    // 实测：手动点停止再点开始，速度能翻好几倍。原因是一样的——重新握手后
-    // 落到了更快的 CDN 节点。这里把它做成自动的：整体速度掉下来了就全体重连。
-    let started_at = Instant::now();
-    let mut best_rate: f64 = 0.0; // 本次下载见过的最好总速度
-    let mut slow_streak: u32 = 0; // 连续几次采样判定为「变慢」
-    let mut boost_cnt: u32 = 0; // 自动重启用掉几次
-    let mut last_boost = Instant::now() - Duration::from_secs(120); // 首次不冷却
-    let mut boost_at: Option<Instant> = None;
-    // 自动重启：冷却 40 秒、全程最多 3 次。以前是 25 秒 / 5 次，
-    // 一次大文件能被重启五轮，每轮 8 条连接全部重来，反而更慢。
-    const BOOST_COOLDOWN: u64 = 40;
-    const BOOST_MAX: u32 = 3;
-    // 剩余量少于这个就别重启了，快下完时重启反而更慢
-    const BOOST_MIN_REMAIN: u64 = 8 * 1024 * 1024;
-    // 真正换过线路（不是单纯重连）的时刻，用来决定状态列显示「换线路中」
-    let mut switch_at: Option<Instant> = None;
-
-    // 等待期间持续刷新进度，同时盯着各段速度
-    loop {
-        if handles.iter().all(|h| h.is_finished()) || cancel.load(Ordering::SeqCst) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(120));
-        let c = counter.load(Ordering::SeqCst).min(size);
-        set_prog(prog, idx, |p| {
-            p.received = c;
-            p.total = size;
-        });
-
-        if last_check.elapsed() >= Duration::from_millis(1500) {
-            let dt = last_check.elapsed().as_secs_f64();
-            last_check = Instant::now();
-            let now: Vec<u64> = (0..segs as usize)
-                .map(|i| seg_done[i].load(Ordering::SeqCst))
-                .collect();
-            let mut sum = 0.0f64;
-            let mut n = 0usize;
-            let mut rates: Vec<Option<f64>> = vec![None; segs as usize];
-            for i in 0..segs as usize {
-                if now[i] < seg_len[i] {
-                    let r = now[i].saturating_sub(last_seg[i]) as f64 / dt;
-                    rates[i] = Some(r);
-                    sum += r;
-                    n += 1;
-                }
-            }
-            // 比同伴慢一大截的段：连接被限速了但没报错，主动断开换一条
-            let mut kicked_now = false;
-            for i in 0..segs as usize {
-                let Some(r) = rates[i] else { continue };
-                let remain = seg_len[i] - now[i];
-                let slow_vs_peers = n >= 2 && r * 3.0 < sum / n as f64;
-                // 只剩最后一段时没有同伴可比：门槛要卡得比 300KB/s 低得多，
-                // 且剩余量还够大。以前最后一个分片 250KB/s 也被反复踢，
-                // 明明在往前走却永远看不到 100%。
-                let last_one = n == 1 && r < 80_000.0 && remain > 1024 * 1024;
-                if (slow_vs_peers || last_one)
-                    && remain > 256 * 1024
-                    && kick_cnt[i].load(Ordering::SeqCst) < 3
-                {
-                    kick_cnt[i].fetch_add(1, Ordering::SeqCst);
-                    kick[i].store(true, Ordering::SeqCst);
-                    kicked_now = true;
-                }
-            }
-            if kicked_now {
-                switch_at = Some(Instant::now());
-            }
-
-            // ---- 整体速度掉下来了 → 全体重连（自动版「暂停→继续」）
-            let remain_total: u64 = (0..segs as usize)
-                .map(|i| seg_len[i].saturating_sub(now[i]))
-                .sum();
-            if sum > best_rate {
-                best_rate = sum;
-            }
-            // 掉到历史最好的 45% 以下：多半是这条线路整体被限速了
-            let dropped = n >= 2 && best_rate > 800_000.0 && sum < best_rate * 0.45;
-            // 开局就一直很慢（历史最好也没起来）：试探性重启一次
-            let early_slow = boost_cnt == 0
-                && n >= 2
-                && started_at.elapsed() >= Duration::from_secs(20)
-                && sum < 600_000.0;
-            if (dropped || early_slow) && remain_total > BOOST_MIN_REMAIN {
-                slow_streak += 1;
-            } else {
-                slow_streak = 0;
-            }
-            // 连续两轮（约 3 秒）都慢才动手，避免速度抖动时乱重启
-            let ready = slow_streak >= 2
-                && boost_cnt < BOOST_MAX
-                && last_boost.elapsed() >= Duration::from_secs(BOOST_COOLDOWN);
-            if ready {
-                boost_cnt += 1;
-                last_boost = Instant::now();
-                boost_at = Some(Instant::now());
-                slow_streak = 0;
-                // 重启后速度要从 0 重新爬，别把爬坡误判成「又变慢了」
-                best_rate = 0.0;
-                boost.fetch_add(1, Ordering::SeqCst);
-            }
-
-            // 状态列提示：重启后 8 秒内说「正在重启提速」，其余时间说「换线路」。
-            // 「换线路」只在真的换过（kicked_now / switch_at 6 秒内）时说，
-            // 别把「速度暂时低了点」也写成换线路，那会让人以为程序在乱换。
-            let mut note = String::new();
-            if boost_at.map(|t| t.elapsed().as_secs() < 8).unwrap_or(false) {
-                note = NOTE_BOOST.to_string();
-            } else if switch_at.map(|t| t.elapsed().as_secs() < 6).unwrap_or(false) {
-                note = NOTE_SWITCH.to_string();
-            }
-            set_prog(prog, idx, |p| p.note = note);
-            last_seg = now;
-        }
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-
-    // 服务器不吃 Range：**断点一个字节都不动**。
-    //
-    // 以前这里直接 drop_segs，于是「暂停一下再继续」经常从 0 开始：一条镜像
-    // 不支持 Range（返回 200 整包）是常见现象，而线路顺序每次启动按测速重排，
-    // 这次排第一的镜像不行、下次排第一的行 —— 用户看到的就是「有时能接着下、
-    // 有时重头下」，毫无规律。现在只把失败原因报上去，由上层换下一条线路继续分片。
-    if unsupported.load(Ordering::SeqCst) {
-        return Err("RANGE_UNSUPPORTED".to_string());
-    }
-    // 用户点了停止 / 某个分片彻底失败：分片留在磁盘上，下次接着下
-    if cancel.load(Ordering::SeqCst) {
-        return Err("CANCELLED".to_string());
-    }
-    if dead_all.load(Ordering::SeqCst) {
-        return Err("ROUTES_DEAD".to_string());
-    }
-    if broken.load(Ordering::SeqCst) {
-        return Err("分片下载中断（断点已保留）".to_string());
-    }
+    let segs = accelerate::fetch_blocks(base_url, routes, route0, dir, target, size,
+        prog, idx, cancel, dead_routes)?;
 
     // 合并前先核对分片总长，缺一块就别拼出一个坏文件
     let mut merged_len = 0u64;
@@ -1755,7 +1390,9 @@ fn download_segmented(
     }
     let _ = out.flush();
     let f = out.into_inner().map_err(|e| format!("合并分片失败：{}", e))?;
-    let _ = f.set_len(size);
+    if f.metadata().map_err(|e| e.to_string())?.len() != size {
+        return Err("合并后文件长度异常".into());
+    }
     drop(f);
     if part_path.exists() {
         let _ = std::fs::remove_file(&part_path);
@@ -1797,14 +1434,14 @@ fn download_one(
         });
         return;
     }
-    let dest = dir.join(&row.target);
     let part = dir.join(format!("{}.part", row.target));
     let meta = meta_path(&dir, &row.target);
 
     // ---- 断点续传前的体检
     // 1) 清单里记的大小和这次要下的对不上（换了版本）→ 旧断点全部作废
     if let Some(old) = read_meta(&meta) {
-        if old.size > 0 && row.size > 0 && old.size != row.size {
+        if old.url != row.url || (old.size > 0 && row.size > 0 && old.size != row.size)
+            || (!row.digest.is_empty() && !old.digest.is_empty() && old.digest != row.digest) {
             clear_parts(&dir, &row.target);
         }
     }
@@ -1839,26 +1476,19 @@ fn download_one(
         clear_parts(&dir, &row.target);
         have0 = 0;
     }
-    // 3) 断点已经等于完整大小 → 上次其实下完了，直接改名收工
-    if row.size > 0 && have0 >= row.size && part.exists() {
-        if dest.exists() {
-            let _ = std::fs::remove_file(&dest);
-        }
-        if std::fs::rename(&part, &dest).is_ok() {
-            let _ = std::fs::remove_file(&meta);
-            set_prog(prog, idx, |p| {
-                p.status = "完成".into();
-                p.received = row.size;
-                p.total = row.size;
-                p.speed = 0.0;
-                p.error.clear();
-                p.note.clear();
-            });
-            return;
-        }
+    // 完整断点和新下载共用最后一道校验，保留已有成品直到校验通过。
+    if row.size > 0 && have0 == row.size && part.exists() {
+        integrity::finish(row, &dir, prog, idx, cancel);
+        return;
     }
     // 记下这次要下什么，下次启动才能认出来接着下
-    write_meta(&dir, row);
+    if let Err(e) = write_meta(&dir, row) {
+        set_prog(prog, idx, |p| {
+            p.status = "失败".into();
+            p.error = format!("无法记录断点布局：{e}");
+        });
+        return;
+    }
 
     set_prog(prog, idx, |p| {
         p.status = "下载中".into();
@@ -1871,7 +1501,7 @@ fn download_one(
 
     // 本轮任务里被判定为「线路挂了」的名字（504/502 之类），后面的文件不再浪费时间试它。
     // 多文件下载时这一条能省掉几十次无意义的超时等待。
-    let live: Vec<(String, String)> = {
+    let mut live: Vec<(String, String)> = {
         let dead = dead_routes.lock().map(|x| x.clone()).unwrap_or_default();
         let v: Vec<(String, String)> = routes
             .iter()
@@ -1885,6 +1515,13 @@ fn download_one(
             v
         }
     };
+    // 最多连续尝试三条故障线路，给直连留一次机会，保留用户的首选线路。
+    if let Some(i) = live.iter().position(|(_, prefix)| prefix.is_empty()) {
+        if i > 2 {
+            let direct = live.remove(i);
+            live.insert(2, direct);
+        }
+    }
     let mut route_errs: Vec<(String, String)> = Vec::new();
     // 连续多少条线路是「线路级失败」（超时/连不上）。连撞 3 条就没必要再一条条等超时了，
     // 线路表扩到 20 条以后这一条很重要，否则全挂时用户要白等好几分钟。
@@ -1917,7 +1554,9 @@ fn download_one(
         // 一旦退回去，进度条就会从 99% 掉到 1%，而且两份数据还会被加在一起，
         // 下次启动被判成「断点比文件还大」直接清空 —— 用户看到的就是「永远下不完」。
         // 所以分片失败时先换条线路再来一轮分片（断点原样保留），实在不行就留着断点报错。
-        if row.size >= 2 * 1024 * 1024 && (ri == 0 || part_bytes(&dir, &row.target) > 0) {
+        if row.size >= 2 * 1024 * 1024 && !part.exists()
+            && (ri == 0 || part_bytes(&dir, &row.target) > 0)
+        {
             let mut seg_route = ri;
             let mut seg_try = 0u32;
             loop {
@@ -1935,19 +1574,7 @@ fn download_one(
                     dead_routes,
                 ) {
                     Ok(_) => {
-                        if dest.exists() {
-                            let _ = std::fs::remove_file(&dest);
-                        }
-                        let _ = std::fs::rename(dir.join(format!("{}.part", row.target)), &dest);
-                        let _ = std::fs::remove_file(&meta);
-                        set_prog(prog, idx, |p| {
-                            p.status = "完成".into();
-                            p.received = row.size;
-                            p.total = row.size;
-                            p.speed = 0.0;
-                            p.error.clear();
-                            p.note.clear();
-                        });
+                        integrity::finish(row, &dir, prog, idx, cancel);
                         return;
                     }
                     Err(e) if e == "CANCELLED" => {
@@ -1964,27 +1591,6 @@ fn download_one(
                         // 服务器不吃 Range（返回 200 整包）/ 文件太小：都别急着清断点。
                         if e == "RANGE_UNSUPPORTED" {
                             route_err = "这条线路不支持断点续传，换一条继续".into();
-                            // 还有别的线路 → 换一条接着分片，断点原样留着。
-                            // 线路顺序每次启动按测速重排，不吃 Range 的镜像排到第一
-                            // 就会把这个文件打回 0 —— 「有时能续、有时重来」的根源。
-                            if have > 0 && seg_try < 3 {
-                                seg_route = (seg_route + 1) % live.len().max(1);
-                                std::thread::sleep(Duration::from_millis(200));
-                                continue;
-                            }
-                            // 三轮都撞上不吃 Range 的线路：没得选了，清掉分片退回单连接。
-                            // 分片和单连接的 .part 是两套进度，留着只会互相打架。
-                            if have > 0 {
-                                clear_parts(&dir, &row.target);
-                            }
-                            break;
-                        }
-                        if e == "RANGE_SKIP" {
-                            // 文件小到不该分片：分片残留对后续单连接没用
-                            if have > 0 {
-                                clear_parts(&dir, &row.target);
-                            }
-                            break;
                         }
                         // 一个字节都没下到 → 没必要再切一次，单连接试一下更快
                         if have == 0 {
@@ -2022,19 +1628,30 @@ fn download_one(
             match req.call() {
                 Ok(resp) => {
                     let status = resp.status();
+                    if resp.header("Content-Type").is_some_and(|t| t.starts_with("text/html"))
+                        && !row.asset.to_lowercase().ends_with(".html")
+                    {
+                        route_err = "线路返回了网页，请换线重试".into();
+                        break;
+                    }
                     let len = resp
                         .header("Content-Length")
                         .and_then(|v| v.parse::<u64>().ok())
                         .unwrap_or(0);
-                    let (start, total) = if status == 206 {
-                        (existing, existing + len)
-                    } else {
-                        (0, len)
-                    };
+                    let start = if status == 206 { existing } else { 0 };
+                    let total = if row.size > 0 { row.size } else { start.saturating_add(len) };
+                    if (status != 200 && status != 206)
+                        || (len > 0 && start.checked_add(len) != Some(total))
+                        || (status == 206 && (total <= start || !integrity::range_ok(
+                            resp.header("Content-Range"), start, total - 1, total)))
+                    {
+                        route_err = "服务器返回的文件长度或区间不符".into();
+                        break;
+                    }
                     // 明明有断点、对面却回 200（不吃 Range）：**不要截断**，换下一条线路。
                     // 以前这里无条件 start=0 + File::create，等于把断点冲掉从 0 重下，
                     // 而线路顺序每次启动按测速重排 —— 撞到一条不续传的镜像就「重来一次」。
-                    if existing > 0 && status != 206 && ri + 1 < live.len() {
+                    if existing > 0 && status != 206 {
                         route_err = "这条线路不支持断点续传，换一条继续".into();
                         break;
                     }
@@ -2063,6 +1680,11 @@ fn download_one(
                         match reader.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
+                                if total > 0 && received + n as u64 > total {
+                                    route_err = "文件超出预期长度".into();
+                                    failed = true;
+                                    break;
+                                }
                                 if let Err(e) = file.write_all(&buf[..n]) {
                                     route_err = format!("写入失败：{}", e);
                                     failed = true;
@@ -2094,22 +1716,11 @@ fn download_one(
                     if failed {
                         continue;
                     }
-                    if total > 0 && received < total {
+                    if total > 0 && received != total {
                         route_err = format!("文件不完整：{}/{}", received, total);
                         continue;
                     }
-                    if dest.exists() {
-                        let _ = std::fs::remove_file(&dest);
-                    }
-                    let _ = std::fs::rename(&part, &dest);
-                    let _ = std::fs::remove_file(&meta);
-                    set_prog(prog, idx, |p| {
-                        p.status = "完成".into();
-                        p.received = received;
-                        p.total = if total > 0 { total } else { received };
-                        p.speed = 0.0;
-                        p.note.clear();
-                    });
+                    integrity::finish(row, &dir, prog, idx, cancel);
                     return;
                 }
                 Err(ureq::Error::Status(code, _)) => {
@@ -2134,6 +1745,10 @@ fn download_one(
                 }
                 Err(e) => {
                     route_err = format!("{}", e);
+                    // 建连超时优先换线路，避免同一镜像连续占用三次超时时间。
+                    if ri + 1 < live.len() {
+                        break;
+                    }
                 }
             }
             if attempt < 3 {
@@ -2204,10 +1819,12 @@ fn spawn_download(
     // 大文件每个都要开 8 条连接，几个一起下就是二十几条连接抢一条宽带，
     // 每条分到的带宽太小，反而更容易被限速拖死。所以有大文件时降并发。
     let big = rows.iter().any(|r| r.size >= 16 * 1024 * 1024);
-    let threads = if big { 2 } else { 3 }.min(total.max(1));
+    let threads = (if big { 2 } else { 3 }).min(total.max(1));
+    let congested = Arc::new(AtomicBool::new(accelerate::peak()));
     // 本轮任务内共享的「线路黑名单」：某条线路 504 后，后面的文件不再试它
     let dead_routes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    for _ in 0..threads {
+    for worker in 0..threads {
+        let congested = congested.clone();
         let rows = rows.clone();
         let routes = routes.clone();
         let cursor = cursor.clone();
@@ -2216,6 +1833,11 @@ fn spawn_download(
         let outdir = outdir.clone();
         let dead_routes = dead_routes.clone();
         std::thread::spawn(move || loop {
+            // 慢速时只限制新文件，现有任务继续传输。第一个线程始终可以领取任务。
+            while worker > 0 && congested.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                if cursor.load(Ordering::Relaxed) >= rows.len() { return; }
+                std::thread::sleep(Duration::from_millis(200));
+            }
             let i = cursor.fetch_add(1, Ordering::SeqCst);
             if i >= rows.len() {
                 break;
@@ -2255,6 +1877,7 @@ fn spawn_download(
 
     // 速度统计 + 结束标志
     std::thread::spawn(move || {
+        let mut slow_since: Option<Instant> = None;
         let mut last: Vec<u64> = vec![0; total];
         let mut last_t = Instant::now();
         loop {
@@ -2263,15 +1886,19 @@ fn spawn_download(
             last_t = Instant::now();
             let mut all_finished = true;
             if let Ok(mut v) = prog.lock() {
+                let mut running = 0;
+                let mut speed = 0.0;
                 for (i, p) in v.iter_mut().enumerate() {
                     let prev = last.get(i).copied().unwrap_or(0);
                     if p.status == "下载中" {
                         p.speed = (p.received.saturating_sub(prev)) as f64 / dt;
+                        running += 1;
+                        speed += p.speed;
                         all_finished = false;
                     } else if p.status == "排队中" {
                         p.speed = 0.0;
                         all_finished = false;
-                    } else if p.status == "合并中" || p.status == "重试中" {
+                    } else if matches!(p.status.as_str(), "合并中" | "重试中" | "校验中") {
                         // 合并/等待自动重试也是没干完，别在这儿提前判完成
                         p.speed = 0.0;
                         all_finished = false;
@@ -2282,6 +1909,13 @@ fn spawn_download(
                         last[i] = p.received;
                     }
                 }
+                if running > 0 && speed < 200.0 * 1024.0 {
+                    slow_since.get_or_insert_with(Instant::now);
+                } else if speed >= 320.0 * 1024.0 || running == 0 {
+                    slow_since = None;
+                }
+                congested.store(accelerate::peak() || slow_since.is_some_and(|t| t.elapsed().as_secs() >= 12),
+                    Ordering::Relaxed);
             }
             if all_finished {
                 break;
@@ -2303,6 +1937,7 @@ const SETTINGS_FILE: &str = "settings.json";
 struct Settings {
     outdir: String,
     repos: String,
+    verify: bool,
     latest_only: bool,
     include_pre: bool,
     win_w: f32,
@@ -2325,6 +1960,7 @@ impl Default for Settings {
         Self {
             outdir: String::new(),
             repos: String::new(),
+            verify: true,
             latest_only: true,
             include_pre: true,
             win_w: 1150.0,
@@ -2361,6 +1997,7 @@ impl Settings {
         if let Some(x) = v["repos"].as_str() {
             s.repos = x.to_string();
         }
+        s.verify = v["verify"].as_bool().unwrap_or(true);
         if let Some(b) = v["latest_only"].as_bool() {
             s.latest_only = b;
         }
@@ -2404,6 +2041,7 @@ impl Settings {
             "v": 1,
             "outdir": self.outdir,
             "repos": self.repos,
+            "verify": self.verify,
             "latest_only": self.latest_only,
             "include_pre": self.include_pre,
             "win_w": self.win_w,
@@ -2437,7 +2075,7 @@ fn clipboard_text() -> Option<String> {
         use windows_sys::Win32::System::DataExchange::{
             CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
         };
-        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
         const CF_UNICODETEXT: u32 = 13;
         if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
             return None;
@@ -2452,7 +2090,8 @@ fn clipboard_text() -> Option<String> {
             if !p.is_null() {
                 let mut n = 0usize;
                 // 上限 64K 字符：路径/仓库地址不可能更长，避免异常数据把界面卡住
-                while *p.add(n) != 0 && n < 65535 {
+                let limit = (GlobalSize(h as _) / 2).min(65535);
+                while n < limit && *p.add(n) != 0 {
                     n += 1;
                 }
                 let slice = std::slice::from_raw_parts(p, n);
@@ -2493,40 +2132,47 @@ fn clipboard_text() -> Option<String> {
 }
 
 /// 给输入框挂一个右键菜单：粘贴 / 复制全部 / 清空。
-fn input_context_menu(
-    resp: &egui::Response,
-    get: impl Fn() -> String,
-    mut set: impl FnMut(String),
-) {
-    let resp2 = resp.clone();
+fn input_context_menu(resp: &egui::Response, text: &mut String, multiline: bool) {
     resp.context_menu(|ui| {
-        // 右键时不一定拿到了焦点，先补上，否则粘进去的文本不知道该给谁
-        resp2.request_focus();
         ui.set_min_width(120.0);
         if ui.button("粘贴").clicked() {
             if let Some(t) = clipboard_text() {
-                ui.ctx().input_mut(|i| i.events.push(egui::Event::Paste(t)));
+                // TextEdit 已消费本帧事件，直接替换选区并更新字符光标。
+                let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
+                let selection = state.cursor.char_range().map(|r| r.primary.index.min(r.secondary.index)..r.primary.index.max(r.secondary.index));
+                let pos = paste_text(text, &t, multiline, selection);
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(pos),
+                )));
+                state.store(ui.ctx(), resp.id);
+                resp.request_focus();
             }
             ui.close_menu();
         }
         if ui.button("复制全部").clicked() {
-            let t = get();
-            if !t.is_empty() {
-                ui.ctx().copy_text(t);
-            }
+            ui.ctx().copy_text(text.clone());
             ui.close_menu();
         }
         ui.separator();
         if ui.button("清空").clicked() {
-            set(String::new());
+            text.clear();
             ui.close_menu();
         }
-        ui.label(
-            egui::RichText::new("Ctrl+V 也能粘贴")
-                .font(pr(11.5))
-                .color(TEXT2),
-        );
     });
+}
+
+fn paste_text(text: &mut String, value: &str, multiline: bool, selection: Option<std::ops::Range<usize>>) -> usize {
+    if !multiline {
+        *text = value.lines().next().unwrap_or("").trim().trim_matches('"').to_owned();
+        return text.chars().count();
+    }
+    let count = text.chars().count();
+    let range = selection.unwrap_or(count..count);
+    let offset = |i| text.char_indices().nth(i).map_or(text.len(), |(n, _)| n);
+    let bytes = offset(range.start)..offset(range.end);
+    let value = value.replace("\r\n", "\n").replace('\r', "\n");
+    text.replace_range(bytes, &value);
+    range.start.min(count) + value.chars().count()
 }
 
 #[derive(Clone, Default)]
@@ -2540,6 +2186,7 @@ struct App {
     repos: String,
     token: String,
     outdir: String,
+    verify: bool,
     latest_only: bool,
     include_pre: bool,
 
@@ -2572,7 +2219,7 @@ struct App {
     /// 检测更新状态 + 后台结果通道
     upd: Upd,
     /// 启动后自动查一次，免得用户不知道有这个功能
-    upd_once: bool,
+    upd_checked: Option<Instant>,
     upd_rx: Option<Receiver<Result<(String, String), String>>>,
     /// 引流小卡片的自动关闭时刻（None = 不显示）
     toast_until: Option<Instant>,
@@ -2683,6 +2330,7 @@ impl App {
             },
             token: String::new(),
             outdir,
+            verify: saved.verify,
             latest_only: if std::env::var("RO_ALLVER").is_ok() {
                 false
             } else {
@@ -2711,7 +2359,7 @@ impl App {
             icon_tex,
             gh_tex,
             upd: Upd::Idle,
-            upd_once: false,
+            upd_checked: None,
             upd_rx: None,
             toast_until: None,
             tip_wait: None,
@@ -2770,6 +2418,7 @@ impl App {
         Settings {
             outdir: self.outdir.clone(),
             repos: self.repos.clone(),
+            verify: self.verify,
             latest_only: self.latest_only,
             include_pre: self.include_pre,
             win_w: self.geo_w,
@@ -2797,7 +2446,7 @@ impl App {
             "{}|{}|{}{}|{:.0}/{:.0}/{:.0}|{}|{:?}",
             st.outdir,
             st.repos,
-            st.latest_only as u8,
+            (st.latest_only as u8) + 2 * (st.verify as u8),
             st.include_pre as u8,
             st.col_plat,
             st.col_size,
@@ -2891,11 +2540,8 @@ impl App {
 
     fn route_pairs(&self) -> Vec<(String, String)> {
         let mut list: Vec<Route> = self.routes.iter().filter(|r| r.ok).cloned().collect();
-        list.sort_by(|a, b| {
-            b.speed
-                .partial_cmp(&a.speed)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let night = accelerate::peak();
+        list.sort_by_cached_key(|r| std::cmp::Reverse(accelerate::score(&r.prefix, r.speed, night) as u64));
         let mut pairs: Vec<(String, String)> =
             list.into_iter().map(|r| (r.name, r.prefix)).collect();
         // 本次没测到的线路照样留在队里：没测速数据时按历史健康度排，
@@ -2905,8 +2551,8 @@ impl App {
             .filter(|(_, p)| !pairs.iter().any(|(_, x)| x == p))
             .collect();
         rest.sort_by(|a, b| {
-            route_score(&b.1)
-                .partial_cmp(&route_score(&a.1))
+            accelerate::score(&b.1, route_score(&b.1), night)
+                .partial_cmp(&accelerate::score(&a.1, route_score(&a.1), night))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         pairs.extend(rest);
@@ -2936,7 +2582,8 @@ impl App {
         // 现在进度按文件名（target）匹配，分组结构可以原样保留。
         self.refresh_resume();
         self.scroll_top = true;
-        let selected: Vec<Row> = self.rows.iter().filter(|r| r.selected).cloned().collect();
+        let mut selected: Vec<Row> = self.rows.iter().filter(|r| r.selected).cloned().collect();
+        for r in &mut selected { r.verify = self.verify; }
         if selected.is_empty() {
             self.errors = vec!["请至少勾选一个文件".into()];
             return;
@@ -3003,7 +2650,10 @@ impl App {
         for (m, have) in items {
             rows.push(Row {
                 repo: m.repo,
-                tag: String::new(),
+                tag: m.tag,
+                intro: m.intro,
+                digest: m.digest,
+                verify: true,
                 asset: m.asset,
                 folder: m.folder,
                 arch: String::new(),
@@ -3966,10 +3616,14 @@ fn parse_ver(s: &str) -> Option<(u32, u32, u32)> {
 fn fetch_latest_desktop() -> Result<(String, String), String> {
     let ag = agent(20);
     let v: Value = api_json(&ag, &format!("/repos/{}/releases?per_page=30", REPO_SLUG), "")?;
+    newest_stable_desktop(&v)
+}
+
+fn newest_stable_desktop(v: &Value) -> Result<(String, String), String> {
     let arr = v.as_array().ok_or_else(|| "返回格式不对".to_string())?;
     let mut best: Option<((u32, u32, u32), String, String)> = None;
     for r in arr {
-        if r["draft"].as_bool() == Some(true) {
+        if r["draft"].as_bool() == Some(true) || r["prerelease"].as_bool() == Some(true) {
             continue;
         }
         let tag = r["tag_name"].as_str().unwrap_or("");
@@ -3977,7 +3631,9 @@ fn fetch_latest_desktop() -> Result<(String, String), String> {
             continue;
         }
         let Some(ver) = parse_ver(tag) else { continue };
-        let page = r["html_url"].as_str().unwrap_or("").to_string();
+        if tag != format!("v{}.{}.{}", ver.0, ver.1, ver.2) { continue; }
+        // 镜像只提供候选版本号，更新链接始终由本地构造。
+        let page = format!("https://github.com/{REPO_SLUG}/releases/tag/{tag}");
         if best.as_ref().map_or(true, |b| ver > b.0) {
             best = Some((ver, tag.to_string(), page));
         }
@@ -4193,10 +3849,9 @@ impl App {
 
     /// 后台线程查 GitHub，界面每帧 try_recv，不阻塞 UI
     fn start_update_check(&mut self, ctx: &egui::Context) {
-        if matches!(self.upd, Upd::Busy) {
-            return;
-        }
-        self.upd = Upd::Busy;
+        if self.upd_rx.is_some() { return; }
+        self.upd_checked = Some(Instant::now());
+        if !matches!(self.upd, Upd::Newer(..)) { self.upd = Upd::Busy; }
         let (tx, rx) = channel();
         self.upd_rx = Some(rx);
         let ctx = ctx.clone();
@@ -4728,6 +4383,7 @@ fn status_cell(ui: &mut egui::Ui, row: &Row, p: Option<&FileProg>) {
                     });
                 }
             }
+            "校验中" => pill(ui, "校验中…", TEXT2, SUN),
             "合并中" => pill(
                 ui,
                 "合并中…",
@@ -4742,7 +4398,7 @@ fn status_cell(ui: &mut egui::Ui, row: &Row, p: Option<&FileProg>) {
             ),
             "完成" => pill(
                 ui,
-                "已完成",
+                if p.note.is_empty() { "已完成" } else { &p.note },
                 egui::Color32::from_rgb(8, 116, 88),
                 egui::Color32::from_rgb(206, 245, 232),
             ),
@@ -5290,10 +4946,11 @@ impl eframe::App for App {
             }
         }
 
-        if !self.upd_once {
-            self.upd_once = true;
+        let interval = Duration::from_secs(if matches!(self.upd, Upd::Fail(_)) { 900 } else { 6 * 3600 });
+        if self.upd_checked.is_none_or(|t| t.elapsed() >= interval) {
             self.start_update_check(ctx);
         }
+        ctx.request_repaint_after(interval.saturating_sub(self.upd_checked.map_or(Duration::ZERO, |t| t.elapsed())));
 
         // 线路池：先把本地缓存顶上（秒开，不联网），缓存过期再后台拉一次
         if !self.pool_boot {
@@ -5324,6 +4981,7 @@ impl eframe::App for App {
                             Upd::Latest
                         }
                     }
+                    Err(_) if matches!(self.upd, Upd::Newer(..)) => self.upd.clone(),
                     Err(e) => Upd::Fail(e),
                 };
             }
@@ -5563,6 +5221,27 @@ impl eframe::App for App {
                 );
             });
 
+        if let Upd::Newer(tag, url) = &self.upd {
+            egui::TopBottomPanel::top("release_update")
+                .exact_height(56.0)
+                .frame(egui::Frame::none().fill(SUN).inner_margin(egui::Margin::symmetric(20.0, 0.0)))
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(egui::RichText::new(format!("发现新版本 {tag}")).font(px(17.0)).color(INK));
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new(format!("当前 v{APP_VERSION}  ·  下载新版后替换旧程序")).font(pr(13.0)).color(INK));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if pixel_button(ui, "立即更新", 120.0, 34.0, BtnKind::Primary, true).clicked() {
+                                open_url("https://ziyuanhuishequ.github.io/release-downloader/#download");
+                            }
+                            if ui.link(egui::RichText::new("查看更新说明").color(INK).underline()).clicked() {
+                                open_url(url);
+                            }
+                        });
+                    });
+                });
+        }
+
         // ---------------- 底部操作栏
         egui::TopBottomPanel::bottom("foot")
             .exact_height(82.0)
@@ -5598,7 +5277,7 @@ impl eframe::App for App {
                             .as_ref()
                             .and_then(|s| {
                                 s.iter()
-                                    .find(|p| !p.note.is_empty())
+                                    .find(|p| p.status == "下载中" && !p.note.is_empty())
                                     .map(|p| p.note.clone())
                             })
                             .unwrap_or_default();
@@ -5612,7 +5291,9 @@ impl eframe::App for App {
                                 let txt = if live {
                                     format!("总速度 {}", fmt_speed(spd))
                                 } else if downloading {
-                                    if boosting {
+                                    if snap.as_ref().is_some_and(|v| v.iter().any(|p| p.status == "校验中")) {
+                                        "正在校验下载文件…".to_string()
+                                    } else if boosting {
                                         "总速度 0 B/s · 正在重启连接".to_string()
                                     } else {
                                         "总速度 0 B/s · 正在换线路".to_string()
@@ -5675,7 +5356,7 @@ impl eframe::App for App {
                                         _ => NOTE_SHORT.to_string(),
                                     }
                                 } else {
-                                    self.status.clone()
+                                    if downloading && note_kind.contains("条线路") {note_kind.clone()} else {self.status.clone()}
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -5797,7 +5478,7 @@ impl eframe::App for App {
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("自动测速择优，失败自动切换；点线路可固定使用")
+                            egui::RichText::new(if accelerate::peak() {"晚高峰模式 · 优先单任务，多线路联合下载"} else {"按实测和分时记录选线 · 点线路设为首选"})
                                 .font(pr(12.5))
                                 .color(TEXT2),
                         );
@@ -5955,7 +5636,7 @@ impl eframe::App for App {
                                 );
                             },
                         );
-                        let inp_w = (ui.available_width() - btn_w - 12.0).max(200.0);
+                        let inp_w = (ui.available_width() - btn_w - 130.0).max(200.0);
                         let resp = input_box(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.repos)
@@ -5966,8 +5647,9 @@ impl eframe::App for App {
                                     .hint_text("microsoft/PowerToys    sharkdp/bat"),
                             )
                         });
-                        let cur = self.repos.clone();
-                        input_context_menu(&resp, || cur.clone(), |v| self.repos = v);
+                        input_context_menu(&resp, &mut self.repos, true);
+                        check_row(ui, &mut self.verify, "SHA-256")
+                            .on_hover_text("下载后自动核对 GitHub 提供的 SHA-256。未提供摘要时只检查大小。");
                         ui.add_space(6.0);
                         if pixel_button(
                             ui,
@@ -6053,8 +5735,7 @@ impl eframe::App for App {
                                             .desired_width(box_w - 24.0),
                                     )
                                 });
-                                let cur = self.outdir.clone();
-                                input_context_menu(&resp, || cur.clone(), |v| self.outdir = v);
+                                input_context_menu(&resp, &mut self.outdir, false);
                                 field_label(ui, "保存到");
                             },
                         );
@@ -6279,6 +5960,9 @@ fn bench_download(args: &[String]) {
     let _ = std::fs::create_dir_all(&outdir);
     let row = Row {
         repo: "test/x".into(),
+        digest: String::new(),
+        verify: true,
+        intro: String::new(),
         tag: "v1".into(),
         asset: name.clone(),
         folder: "Windows".into(),
@@ -6475,6 +6159,19 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn update_banner_uses_only_stable_releases_and_official_links() {
+        let releases = serde_json::json!([
+            {"tag_name":"v2.0.0","draft":true}, {"tag_name":"v2.1.0","prerelease":true},
+            {"tag_name":"v3.0.0-beta"}, {"tag_name":"ext-v2.1.1"}, {"tag_name":"v1.9.0"},
+            {"tag_name":"v1.10.0","html_url":"https://example.org/"}
+        ]);
+        let (tag,link) = newest_stable_desktop(&releases).unwrap();
+        assert_eq!(tag, "v1.10.0");
+        assert_eq!(link, format!("https://github.com/{REPO_SLUG}/releases/tag/v1.10.0"));
+        assert!(parse_ver(&tag) > parse_ver("1.9.0"));
+    }
+
     /// 用户反馈「99% 又从头下」的根因之一：`.part` 和 `.partN` 同时存在时，
     /// 旧代码把两份字节数加在一起，超过文件总大小 → 下次启动判定断点损坏 → 清空重下。
     #[test]
@@ -6610,6 +6307,10 @@ mod resume_tests {
                         }
                     }
                     let text = String::from_utf8_lossy(&req).to_string();
+                    if text.starts_with("GET /busy/") {
+                        let _ = conn.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
                     let norange = text.starts_with("GET /norange/");
                     let len = d.len();
                     let mut from = 0usize;
@@ -6678,6 +6379,9 @@ mod resume_tests {
     fn row_of(url: &str, size: u64, target: &str) -> Row {
         Row {
             repo: "gityuanbao/liuxiaoyan-action".into(),
+            digest: String::new(),
+            verify: true,
+            intro: String::new(),
             tag: "v58.1".into(),
             asset: target.into(),
             folder: "Windows".into(),
@@ -6724,6 +6428,92 @@ mod resume_tests {
         download_one(row, outdir, &routes, &prog, &cancel, &dead, 0);
     }
 
+    #[test]
+    fn verify_resume_and_preserve_existing_file() {
+        let root = tmpdir("digest");
+        let dir = root.join("liuxiaoyan-action/Windows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut row = row_of("https://github.com/gityuanbao/liuxiaoyan-action/releases/download/v58.1/app.zip", 3, "app.zip");
+        row.intro = "项目简介\n第二行".into();
+        row.digest = integrity::digest("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(!row.digest.is_empty());
+        write_meta(&dir, &row).unwrap();
+        let meta = read_meta(&meta_path(&dir, &row.target)).unwrap();
+        assert_eq!((&row.digest, &row.tag, &row.intro), (&meta.digest, &meta.tag, &meta.intro));
+        let dest = dir.join("app.zip");
+        let part = dir.join("app.zip.part");
+        let info = dir.join("app.zip.项目说明.txt");
+        let run = |row: &Row| {
+            let prog = Arc::new(Mutex::new(Vec::new()));
+            run_one(row, root.to_str().unwrap(), vec![], Arc::new(AtomicBool::new(false)), prog.clone());
+            let p = prog.lock().unwrap();
+            (p[0].status.clone(), p[0].note.clone(), p[0].error.clone())
+        };
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&part, b"abd").unwrap();
+        let (status, _, error) = run(&row);
+        assert_eq!(status, "失败");
+        assert!(error.contains("SHA-256"));
+        assert!(!part.exists() && !info.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        std::fs::write(&part, b"abc").unwrap();
+        let (status, note, _) = run(&row);
+        assert_eq!(status, "完成");
+        assert!(note.contains("通过"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        let text = std::fs::read_to_string(info).unwrap();
+        assert!(text.contains("项目简介") && text.contains("v58.1") && text.contains("SHA-256 通过"));
+        let ext = if cfg!(windows) {
+            "url"
+        } else if cfg!(target_os = "macos") {
+            "webloc"
+        } else {
+            "html"
+        };
+        let link = dir.join(format!("gityuanbao-liuxiaoyan-action-仓库.{ext}"));
+        let shortcut = std::fs::read_to_string(link).unwrap();
+        let home = "https://github.com/gityuanbao/liuxiaoyan-action";
+        match ext {
+            "url" => assert_eq!(shortcut, format!("[InternetShortcut]\r\nURL={home}\r\n")),
+            "webloc" => assert!(shortcut.contains(&format!("<string>{home}</string>"))),
+            _ => assert!(shortcut.contains(&format!("0;url={home}"))),
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_range_and_paste() {
+        assert!(integrity::range_ok(Some("bytes 2-5/8"), 2, 5, 8));
+        for bad in [None, Some("bytes 0-3/8"), Some("bytes 2-5/9"), Some("bytes 2-6/8")] {
+            assert!(!integrity::range_ok(bad, 2, 5, 8));
+        }
+        let mut text = String::from("仓库\nold");
+        let pos = paste_text(&mut text, "a/b\r\nc/d", true, Some(3..6));
+        assert_eq!((text.as_str(), pos), ("仓库\na/b\nc/d", 10));
+        paste_text(&mut text, "\"D:\\下载\"\r\n", false, None);
+        assert_eq!(text, "D:\\下载");
+    }
+
+    #[test]
+    fn reject_truncated_response_and_failed_rename() {
+        let root = tmpdir("short");
+        let srv = start_server(b"ab".to_vec(), 0);
+        let row = row_of(&srv.base, 3, "app.zip");
+        let dir = root.join("liuxiaoyan-action/Windows");
+        let prog = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_one(&row, root.to_str().unwrap(), vec![("local".into(), String::new())], cancel.clone(), prog.clone());
+        assert_eq!(prog.lock().unwrap()[0].status, "失败");
+        assert!(!dir.join("app.zip").exists());
+        std::fs::create_dir(dir.join("app.zip")).unwrap();
+        std::fs::write(dir.join("app.zip.part"), b"abc").unwrap();
+        run_one(&row, root.to_str().unwrap(), vec![], cancel, prog.clone());
+        assert_eq!(prog.lock().unwrap()[0].status, "失败");
+        assert!(dir.join("app.zip.part").exists());
+        srv.stop.store(true, Ordering::SeqCst);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// 停止 → 接着下：断点必须还在，第二轮只补剩下的字节
     #[test]
     fn stop_then_resume_keeps_progress() {
@@ -6768,6 +6558,72 @@ mod resume_tests {
             size
         );
         srv.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn dynamic_blocks_and_legacy_resume() {
+        let size=24*1024*1024;
+        let data=payload(size);
+        let srv=start_server(data.clone(),0);
+        let alt=start_server(data.clone(),0);
+        let root=tmpdir("multi");
+        let sub=root.join("liuxiaoyan-action/Windows");
+        std::fs::create_dir_all(&sub).unwrap();
+        let row=row_of(&srv.base,size as u64,"multi.zip");
+        let routes=vec![("备用".into(),alt.base.clone()+"/"),("直连".into(),String::new())];
+        let run=||run_one(&row,root.to_str().unwrap(),routes.clone(),Arc::new(AtomicBool::new(false)),Arc::new(Mutex::new(Vec::new())));
+        assert_eq!(accelerate::count(size as u64,false),12);
+        run();
+        assert_eq!(std::fs::read(sub.join("multi.zip")).unwrap(),data);
+        assert!(srv.served.load(Ordering::SeqCst)>0 && alt.served.load(Ordering::SeqCst)>0);
+        assert_eq!(srv.served.load(Ordering::SeqCst)+alt.served.load(Ordering::SeqCst),size as u64);
+        std::fs::remove_file(sub.join("multi.zip")).unwrap();
+        // 旧版第 7 片的位置在新分块下不同，必须沿用旧布局。
+        std::fs::write(sub.join("multi.zip.part6"),&data[size*6/8..size*6/8+1000]).unwrap();
+        run();
+        assert_eq!(std::fs::read(sub.join("multi.zip")).unwrap(),data);
+        assert_eq!(srv.served.load(Ordering::SeqCst)+alt.served.load(Ordering::SeqCst),2*size as u64-1000);
+        srv.stop.store(true,Ordering::SeqCst);
+        alt.stop.store(true,Ordering::SeqCst);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn busy_mirrors_reach_direct_and_keep_resume() {
+        let size = 2 * 1024 * 1024;
+        let data = payload(size);
+        let srv = start_server(data.clone(), 0);
+        let root = tmpdir("busy");
+        let sub = root.join("liuxiaoyan-action/Windows");
+        std::fs::create_dir_all(&sub).unwrap();
+        let row = row_of(&srv.base, size as u64, "file.bin");
+        let run = |routes| {
+            let p = Arc::new(Mutex::new(Vec::new()));
+            run_one(&row, root.to_str().unwrap(), routes, Arc::new(AtomicBool::new(false)), p.clone());
+            let state = p.lock().unwrap()[0].status.clone();
+            state
+        };
+        let seg = sub.join("file.bin.part0");
+        std::fs::write(&seg, &data[..1024]).unwrap();
+        assert_eq!(run(vec![("不支持续传".into(), srv.norange.clone())]), "失败");
+        assert_eq!(std::fs::read(&seg).unwrap(), &data[..1024]);
+        let busy = srv.base.replace("/file.bin", "/busy/");
+        let mut routes: Vec<_> = (0..5).map(|i| (i.to_string(), format!("{busy}{i}/"))).collect();
+        routes.push(("直连".into(), String::new()));
+        srv.served.store(0, Ordering::SeqCst);
+        assert_eq!(run(routes.clone()), "完成");
+        assert_eq!(std::fs::read(sub.join("file.bin")).unwrap(), data);
+        assert_eq!(srv.served.load(Ordering::SeqCst), size as u64 - 1024);
+        // 单连接也要保留断点，不能误当成新分片下载。
+        let part = sub.join("file.bin.part");
+        std::fs::write(&part, &data[..2048]).unwrap();
+        assert_eq!(run(vec![("不支持续传".into(), srv.norange.clone())]), "失败");
+        assert_eq!(std::fs::read(&part).unwrap(), &data[..2048]);
+        srv.served.store(0, Ordering::SeqCst);
+        assert_eq!(run(routes), "完成");
+        assert_eq!(srv.served.load(Ordering::SeqCst), size as u64 - 2048);
+        srv.stop.store(true, Ordering::SeqCst);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 换线路：第一条镜像不吃 Range，也绝不能把断点清掉

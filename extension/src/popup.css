@@ -68,21 +68,18 @@ body {
 .bili svg { width: 17px; height: 17px; display: block; }
 .bili:hover { background: #FB7299; color: #fff; }
 
-/* 有新版本时的提示条：只占一行，点了跳官网下载页 */
-.upd {
-  display: flex; align-items: center; gap: 8px;
-  padding: 5px 12px;
-  background: #FFECBE;
-  border-bottom: 2px solid var(--ink);
-  font-size: 11px; font-weight: 700; color: #965C06;
-}
-.upd .u1 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.upd .ub {
-  border: 2px solid var(--ink); background: var(--coral); color: #fff;
-  font-size: 10.5px; font-weight: 800; padding: 1px 7px; cursor: pointer;
-  font-family: inherit; white-space: nowrap;
-}
-.upd .ub:hover { filter: brightness(1.06); }
+/* 更新入口不随下载列表滚动。 */
+.upd { display:flex; flex:none; align-items:center; gap:10px; padding:9px 12px;
+  background:var(--sun); border-bottom:3px solid var(--ink); color:var(--ink); }
+.upd-arrow { border:2px solid var(--ink); background:var(--paper); width:26px; height:26px;
+  text-align:center; font-size:20px; line-height:20px; font-weight:900; }
+.upd .u1 { flex:1; min-width:0; line-height:1.45; }
+.upd strong { display:block; font-size:14px; }
+.upd small { display:block; font-size:11px; }
+.upd .ub { border:2px solid var(--ink); background:var(--ink); color:white;
+  padding:6px 10px; font:inherit; font-weight:800; cursor:pointer; box-shadow:2px 2px 0 #ac651c; }
+.upd .ub:hover { background:#3d4058; }
+.upd .ub:focus-visible { outline:2px solid white; outline-offset:-4px; }
 
 /* GitHub 国内访问开关 */
 .boost {
@@ -143,12 +140,12 @@ body {
 
 /* 筛选 */
 .chipbar {
-  display: flex; gap: 6px; align-items: center;
+  display: flex; gap: 4px; align-items: center;
   padding: 0 12px 8px; flex-wrap: wrap;
 }
 .tg {
   border: 2px solid var(--ink); background: var(--paper); color: var(--text2);
-  font-size: 11.5px; font-weight: 600; padding: 2px 8px; cursor: pointer;
+  font-size: 11.5px; font-weight: 600; padding: 2px 5px; cursor: pointer;
 }
 .tg:hover { background: #fff; }
 .tg.on { background: var(--ink); color: var(--cream); }
@@ -238,7 +235,7 @@ body {
 .tflag { font-size: 9.5px; font-weight: 800; padding: 0 4px; border: 1px solid var(--ink); background: #EFE7D2; white-space: nowrap; }
 .tflag.ok { background: #B8E6C8; }
 .tflag.bad { background: #FFC9B4; }
-.tact { display: flex; gap: 12px; margin-top: 3px; }
+.tact { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 3px; }
 .tact .lnk { font-size: 10.5px; padding: 0; }
 .tact .lnk[disabled] { opacity: .5; text-decoration: none; }
 .tlast { font-size: 11px; padding: 7px 12px; border-bottom: 1px dashed #E6DCC6; }
@@ -335,3 +332,11 @@ body {
 .bottom a { color: var(--text2); }
 .bottom #dlCount { font-weight: 700; color: #087458; }
 .bottom #dlCount:empty { display: none; }
+
+.takeover { display:flex; align-items:center; justify-content:space-between; gap:6px; background:#fff8e9; padding:6px 12px; border-bottom:1px solid #ead9b7; color:var(--text2); font-size:11.5px; }
+#btnTakeover { height:auto; width:auto; padding:4px 7px; font-size:11.5px; white-space:nowrap; }
+#btnTakeover[aria-pressed=true] { background:var(--mint); }
+.source-link { background:transparent; color:#792e19; cursor:pointer; border:0; font-size:11px; padding:1px; text-decoration:underline; white-space:nowrap; }
+.busy-tip { background:#ffecbe; padding:6px 10px; line-height:1.55; color:#783c0e; font-size:11.5px; }
+
+.tact > [data-url] { display: inline-flex; gap: 8px; align-items: center; }

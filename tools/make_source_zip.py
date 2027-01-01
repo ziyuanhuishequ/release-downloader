@@ -1,6 +1,6 @@
 """打包源码 zip：GitHub-Release-Downloader-Source-v<版本>.zip
 
-只收源码、资源、文档和截图，不含 target/、测试脚本、打包产物。
+包含源码、资源、文档、截图和测试脚本，排除 target/ 和打包产物。
 """
 import json
 import os
@@ -26,6 +26,7 @@ INCLUDE_DIRS = [
 ]
 INCLUDE_FILES = [
     "README.md",
+    "_release_notes_190.md",
     "使用说明.txt",
     "LICENSE",
     ".gitignore",
@@ -40,7 +41,7 @@ INCLUDE_FILES = [
     "extension/make_icons.py",
 ]
 SKIP_EXT = {".zip", ".exe", ".pyc"}
-SKIP_NAME = {"icon.ico", "icon.res", "icon.rgba"}   # 图标由 make_icon.py 生成，体积大
+SKIP_NAME = {".update_ext.json"}  # 保留编译时必需的图标，不打包本机路径配置
 
 out = os.path.join(ROOT, f"{PREFIX}.zip")
 count = 0

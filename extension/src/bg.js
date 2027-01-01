@@ -105,14 +105,15 @@ function apiHint(code) {
 }
 
 async function ghFetch(path, settings) {
-  var headers = { 'Accept': 'application/vnd.github+json' };
-  if (settings && settings.token) headers['Authorization'] = 'Bearer ' + settings.token;
-  var list = apiOrder();
+  var token = settings && settings.token;
+  var list = token ? API_CHANNELS.slice() : apiOrder();
   var errs = [];
   var left = list.length;
   var done = false;
 
-  function fetchWithTimeout(url) {
+  function fetchWithTimeout(url, isDirect) {
+    var headers = { 'Accept': 'application/vnd.github+json' };
+    if (isDirect && token) headers.Authorization = 'Bearer ' + token;
     var c = new AbortController();
     var t = setTimeout(function () { try { c.abort(); } catch (e) {} }, 11000);
     return fetch(url, { headers: headers, cache: 'no-store', signal: c.signal })
@@ -136,7 +137,7 @@ async function ghFetch(path, settings) {
       // 直连先发，镜像按阶梯延后：直连正常时不会产生多余的镜像请求
       setTimeout(function () {
         if (done) return;
-        fetchWithTimeout(ch.base + path).then(function (res) {
+        fetchWithTimeout(ch.base + path, ch.base === API_BASE).then(function (res) {
           if (done) return;
           if (res.ok) {
             return res.json().then(function (data) {
@@ -202,15 +203,61 @@ function extRepoPath() {
   return String(APP_INFO.repo || '').replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '');
 }
 
-async function checkExtUpdate(force) {
+var updatePending = null;
+var UPDATE_NOTICE = 'ghdl-release-update';
+
+function checkExtUpdate(force) {
+  if (!updatePending) {
+    updatePending = loadUpdate(force).finally(function () { updatePending = null; });
+  }
+  return updatePending;
+}
+
+async function announceUpdate(info) {
+  paintUpdBadge();
+  if (!info.hasUpdate || !info.ver || !EXT.notifications) return;
+  try {
+    var seen = await EXT.storage.local.get(['notifiedVersion','extUpdSkip']);
+    if (seen.notifiedVersion === info.ver || seen.extUpdSkip === info.tag) return;
+    if ((await getSettings()).notifyUpdate === false) return;
+    var shown = await new Promise(function (resolve) {
+      callExt(EXT.notifications.create, EXT.notifications, [UPDATE_NOTICE, {
+        type: 'basic', iconUrl: EXT.runtime.getURL('icons/icon128.png'),
+        title: 'Release 下载助手发布了 v' + info.ver,
+        message: '当前版本 v' + info.cur + '。点击打开官网下载页，获取新版扩展。'
+      }], function(err) { resolve(!err); });
+    });
+    if (shown) await EXT.storage.local.set({notifiedVersion:info.ver});
+  } catch (e) {}
+}
+
+try {
+  EXT.notifications.onClicked.addListener(function (id) {
+    if (id !== UPDATE_NOTICE) return;
+    callExt(EXT.tabs.create, EXT.tabs, [{url:EXT_DL_SITE}]);
+    callExt(EXT.notifications.clear, EXT.notifications, [id]);
+  });
+} catch (e) {}
+
+try {
+  // MV3 后台会被回收，定期检查由浏览器唤醒，不依赖常驻定时器。
+  EXT.alarms.onAlarm.addListener(function (alarm) {
+    if (alarm.name === UPDATE_NOTICE) checkExtUpdate(false).catch(function () {});
+  });
+  callExt(EXT.alarms.get, EXT.alarms, [UPDATE_NOTICE], function (err, alarm) {
+    if (!alarm) EXT.alarms.create(UPDATE_NOTICE, {periodInMinutes:60});
+  });
+} catch (e) {}
+
+async function loadUpdate(force) {
   var cur = extVersion();
-  if (!force && extUpdate && Date.now() - (extUpdate.ts || 0) < EXT_UPD_TTL) return extUpdate;
+  if (!force && extUpdate && Date.now() - (extUpdate.ts || 0) < (extUpdate.error ? 900000 : EXT_UPD_TTL)) return extUpdate;
   if (!force) {
     try {
       var cached = (await EXT.storage.local.get('extUpd')).extUpd;
-      if (cached && cached.cur === cur && Date.now() - (cached.ts || 0) < EXT_UPD_TTL) {
+      if (cached && cached.cur === cur && Date.now() - (cached.ts || 0) < (cached.error ? 900000 : EXT_UPD_TTL)) {
         extUpdate = cached;
-        paintUpdBadge();
+        await announceUpdate(cached);
         return cached;
       }
     } catch (e) {}
@@ -230,13 +277,14 @@ async function checkExtUpdate(force) {
     // 查不到就安静地算了：这只是提醒，不该弹错误框打扰下载
     out.error = (e && e.message) || String(e);
   }
+  if (out.error && extUpdate && extUpdate.hasUpdate) return force ? out : extUpdate;
   extUpdate = out;
   try { await EXT.storage.local.set({ extUpd: out }); } catch (e) {}
-  paintUpdBadge();
+  await announceUpdate(out);
   return out;
 }
 
-/* 角标优先显示正在下载的数量；没在下载时才用来提示「有新版本」 */
+/* 有下载任务时保留数量，并标出版本更新。 */
 function paintUpdBadge() {
   updateBadge();
 }
@@ -253,6 +301,7 @@ function normRelease(r, repo) {
       return {
         name: a.name,
         size: a.size,
+        digest: a.digest || '',
         type: a.content_type,
         downloads: a.download_count,
         url: a.browser_download_url || ('https://github.com/' + repo + '/releases/download/' + r.tag_name + '/' + a.name)
@@ -424,7 +473,7 @@ var LOOKS_GITHUB = /data-color-mode|fluid-icon|octolytics|<title>[^<]*GitHub/i;
 /* 这些路径必须留在真 GitHub：镜像没有登录态，跳过去只会白屏。
  * 注意：Chrome 对 DNR 正则有 2KB 编译内存上限，这里不能写太长（写成一大串
  * 可选路径会被整条拒掉，连带另一条重定向规则一起失效）。 */
-var BOOST_ALLOW_RE = '^https?://(?:www\\.)?github\\.com/(?:login|logout|signup|join|session|settings|account)(?:/|\\?|$)';
+var BOOST_ALLOW_RE = '^https?://(?:www\\.)?github\\.com/(?:login|logout|signup|join|session|settings|account|[^/]+/[^/]+/releases/download|[^/]+/[^/]+\\?ghdl_original=1)(?:/|\\?|$)';
 
 /* 规则只匹配 main_frame（页面导航）：
  * - 页面里点链接、地址栏输入都会跳镜像
@@ -903,6 +952,28 @@ function routeTier(p) {
   return 3;
 }
 
+// 分时学习只使用每条线路真正传输的字节与用时，不能把多线总速度算在第一条上。
+async function rememberLanes(task, samples) {
+  if (!Array.isArray(samples) || !samples.length) return;
+  var stats = await loadStats();
+  samples.forEach(function (m) {
+    if (!(task.segPool || []).some(function (r) { return r.prefix === m.prefix; })) return;
+    var s = stats[m.prefix] || (stats[m.prefix] = {ok:0,fail:0,sumBps:0});
+    var period = task.evening ? 'evening' : 'day';
+    var old = s[period];
+    var rate = m.ms ? m.bytes * 1000 / m.ms : 0;
+    var good = m.hits / Math.max(1,m.hits+m.fails);
+    s[period] = {
+      ts: Date.now(), first: m.hits ? Math.round(m.first / m.hits) : 0,
+      speed: old ? 0.65*old.speed + 0.35*rate : rate,
+      reliability: old ? 0.65*old.reliability + 0.35*good : good
+    };
+    noteRoute(m.prefix, m.hits > 0, rate);
+  });
+  statsDirty = true;
+  saveStats();
+}
+
 async function routesForFile(url, settings) {
   var probed = null;
   if (settings.autoProbe) {
@@ -922,7 +993,10 @@ async function routesForFile(url, settings) {
     if (a._tier !== b._tier) return a._tier - b._tier;
     var ab = (a._p && a._p.ok) ? (a._p.bps || 0) : 0;
     var bb = (b._p && b._p.ok) ? (b._p.bps || 0) : 0;
-    if (ab !== bb) return bb - ab;                       // 同档里实测快的在前
+    var night = eveningMode(null);
+    var sa = timedSpeed(stats, a.prefix, ab, night);
+    var sb = timedSpeed(stats, b.prefix, bb, night);
+    if (sa !== sb) return sb - sa;
     return routeScore(stats, b.prefix) - routeScore(stats, a.prefix);   // 再按历史健康度
   });
   var order = decorated.map(function (r) { return { name: r.name, prefix: r.prefix }; });
@@ -1040,35 +1114,53 @@ function updateBadge() {
   var n = pendingCount();
   try {
     if (!EXT.action || !EXT.action.setBadgeText) return;   // 老浏览器没有 action 也不该拖垮后台
-    if (n) {
-      EXT.action.setBadgeText({ text: String(n) });
-      EXT.action.setBadgeBackgroundColor({ color: '#FF6A3D' });
-      return;
-    }
-    // 空闲时角标让给「有新版本」，别的都不显示
-    if (extUpdate && extUpdate.hasUpdate) {
-      EXT.action.setBadgeText({ text: '新' });
-      EXT.action.setBadgeBackgroundColor({ color: '#2ED3A5' });
+    var newer = extUpdate && extUpdate.hasUpdate;
+    if (EXT.action.setTitle) EXT.action.setTitle({title:newer ?
+      'Release 下载助手 · 发现新版本 v' + extUpdate.ver + '，点此更新' : APP_INFO.name});
+    if (newer || n) {
+      EXT.action.setBadgeText({text:newer ? (n ? '↑' + n : '更新') : String(n)});
+      EXT.action.setBadgeBackgroundColor({color:newer ? '#BC3125' : '#FF6A3D'});
       return;
     }
     EXT.action.setBadgeText({ text: '' });
   } catch (e) {}
 }
 
+function saveDiskQueue() {
+  // 不保存令牌、测速 URL、Cookie 或带查询参数的临时下载地址。
+  var rows = tasks.filter(function (t) {
+    return t.disk && /^https:\/\/github\.com\/[^?#]+$/.test(t.url) &&
+      ['paused','probing','queued','downloading'].includes(t.status);
+  }).map(function (t) {
+    return {id:t.id,url:t.url,name:t.name,path:t.path,size:t.size,digest:t.digest || '',
+      total:t.size,status:'paused',disk:true,committed:t.committed || 0,
+      received:t.committed || 0,tries:0,routeIdx:0,speed:0};
+  });
+  return EXT.storage.local.set({diskQueue:rows});
+}
+
 async function persist() {
   try {
-    await EXT.storage.session.set({ tasks: tasks.slice(-50).map(function (t) { return t; }) });
+    await saveDiskQueue();
+    var active = tasks.filter(function (t) {return !['failed','done','canceled'].includes(t.status);});
+    var recent = tasks.filter(function (t) {return ['failed','done','canceled'].includes(t.status);}).slice(-50);
+    await EXT.storage.session.set({ tasks: tasks.filter(function(t){return active.includes(t) || recent.includes(t);}) });
   } catch (e) {}
 }
 
 function pushTask(t) {
   tasks.push(t);
-  if (tasks.length > 60) tasks = tasks.slice(-60);
+  if (tasks.length > 60) {
+    var old = tasks.findIndex(function (x) { return ['done','failed','canceled'].includes(x.status); });
+    if (old >= 0) tasks.splice(old,1);
+  }
 }
 
 /* 按两次事件之间的增量算瞬时速度，再做一次平滑，避免数字乱跳 */
 function sampleSpeed(task, received) {
   var now = Date.now();
+  if (task._lastByteAt) task._lastByteAt = now;
+  task.stalled = false;
   var prev = task._sp;
   if (!prev) { task._sp = { b: received, t: now }; return; }
   var dt = (now - prev.t) / 1000;
@@ -1084,11 +1176,12 @@ function sampleSpeed(task, received) {
 /* 自动「暂停→继续」提速：
  * 单连接靠 downloads 的 pause/resume，等于让浏览器换一条连接重新要剩余字节；
  * 分片下载则把慢掉的分片重连，已经下好的部分不丢。
- * 触发条件跟桌面版一致：掉到本次峰值 45% 以下、连着两次、间隔 25 秒、最多 5 次。 */
+ * 扩展触发条件：掉到本次峰值 45% 以下、连着两次、间隔 25 秒、最多 5 次。 */
 function maybeBoost(task) {
   if (task.status !== 'downloading') return false;   // 暂停/排队时别乱重连
   var total = task.total || task.size || 0;
   if (!total) return false;
+  if (task.whole || task.verifying || task.blobUrl) return false;
   if ((task.boostCount || 0) >= 5) return false;
   if (total - task.received < 1024 * 1024) return false;    // 尾巴就不折腾了
   var now = Date.now();
@@ -1112,7 +1205,7 @@ function maybeBoost(task) {
     segSend({ type: 'seg-boost', id: task.id });
     /* 同一地址重连两次还没起色，说明不是「连接走霉运」，而是这条线路被限速了 ——
      * 这时候原地重连多少次都一样，换线路才有用。 */
-    if ((task.boostCount || 0) >= 2 && (task.routeRotations || 0) < MAX_SEG_ROTATIONS) {
+    if ((task.segLanes || 0) < 2 && (task.boostCount || 0) >= 2 && (task.routeRotations || 0) < MAX_SEG_ROTATIONS) {
       rotateSeg(task, null);
     }
   } else if (task.downloadId) {
@@ -1128,13 +1221,58 @@ function maybeBoost(task) {
 }
 
 /* 慢速判定：连续 SLOW_JUDGE_MS 低于阈值就把任务标成 slow，界面据此提示换线路 */
+// 多线同时变慢时，最多补测两条未在使用的线路。只替换最慢的一条，保留其余连接。
+async function tryFasterLane(task) {
+  var now = Date.now();
+  if (!task.segmented || task.whole || !task.segActive || task.segActive.length < 1 ||
+      now - (task.lastExtraProbe || 0) < 45000 || (task.extraRounds || 0) >= 3) return;
+  var settings = settingsCache || DEFAULT_SETTINGS;
+  if (!settings.autoProbe || settings.preferRoute) return;
+  var candidates = (task.segPool || []).filter(function (r) {
+    return task.segActive.indexOf(r.prefix) < 0 && (badUntil.get(r.prefix) || 0) < now &&
+      (slowUntil.get(r.prefix) || 0) < now;
+  });
+  if (!candidates.length) return;
+  task.lastExtraProbe = now;
+  var offset = 2 * (task.extraRounds || 0) % candidates.length;
+  task.extraRounds = (task.extraRounds || 0) + 1;
+  var tested = await Promise.all(candidates.slice(offset, offset + 2).map(async function (r) {
+    var result = await probeOne(r, task.url, 3000);
+    return { route: r, speed: result.ok && result.code === 206 ? result.bps : 0 };
+  }));
+  var best = tested.sort(function (a, b) { return b.speed - a.speed; })[0];
+  if ((!task.busy && !(task.peak && task.busySince)) || task.status !== 'downloading' || !task.segmented || task.whole ||
+      task.segActive.indexOf(best.route.prefix) >= 0 || !task.laneRates) return;
+  var worst = task.segActive.slice().sort(function (a, b) {
+    return (task.laneRates[a] || 0) - (task.laneRates[b] || 0);
+  })[0];
+  if (!(best.speed > Math.max(64 * 1024, (task.laneRates[worst] || 0) * 1.5))) return;
+  segSend({ type: 'seg-replace', id: task.id, old: worst, urls: [best.route] });
+  task.segActive[task.segActive.indexOf(worst)] = best.route.prefix;
+  demoteRoute(worst, 90000);
+  if (task.routePrefix === worst) {
+    task.routePrefix = best.route.prefix;
+    task.route = best.route.name;
+  }
+}
+
 function judgeSlow(task) {
   if (task.status !== 'downloading') return;         // 暂停时速度本来就是 0，别误判成慢
+  if (task.blobUrl || task.verifying) return;
   var s = settingsCache || DEFAULT_SETTINGS;
   var th = Math.max(5, s.lowSpeedKB || 40) * 1024;
   var total = task.total || task.size || 0;
   var now = Date.now();
   var nearEnd = total && task.received > total * 0.92;
+  if (!nearEnd && task.speed > 0 && task.speed < Math.max(th, 200 * 1024)) {
+    task.busySince = task.busySince || now;
+    task.busy = now - task.busySince >= 12000;
+    if (task.busy || (task.peak && now - task.busySince >= 6000)) tryFasterLane(task).catch(function () {});
+  } else {
+    task.busy = false;
+    task.busySince = 0;
+  }
+  if (task.whole || (!task.segmented && task.busy)) return;
   /* 分片任务多一条判据：掉到本次峰值的 35% 以下也算「变慢」。
    * 用户感受就是「刚才还有 800KB/s，现在只剩 100KB/s」——
    * 只看 40KB/s 这个绝对阈值的话，这种情况永远不会触发换线。
@@ -1162,6 +1300,8 @@ function judgeSlow(task) {
    * 这是「用一阵就慢」的主要解法 —— 镜像被限速后，换条线路往往立刻回到几百 KB/s，
    * 而已经下好的部分一个字节都不浪费。 */
   if (task.segmented) {
+    // 多条线路仍然有进度时，让上面的补测只替换最慢的一条，避免打断其余连接。
+    if (multiLane) return;
     if ((task.routeRotations || 0) >= MAX_SEG_ROTATIONS) return;
     if ((absSlow || dip) && spent >= SEG_ROTATE_MS) {
       var prev = task.routePrefix;
@@ -1210,7 +1350,7 @@ async function doSwitchRoute(task, prefix, auto) {
   /* 分片任务：换线不用把文件重下。
    * 直接让 off.js 把剩余区间换到下一条线路，已下的 chunks 全部保留。
    * 手点「换线路」也走这条路 —— 下到一半换线不再从头开始。 */
-  if (task.segmented) {
+  if (task.segmented && !task.whole) {
     var prevPrefix = task.routePrefix;
     if (rotateSeg(task, prefix === undefined ? null : prefix)) {
       if (auto) {
@@ -1224,7 +1364,8 @@ async function doSwitchRoute(task, prefix, auto) {
 
   var settings = await settingsNow();
   var order = await routesForFile(task.url, settings);
-  if (!order.length) return false;
+  if (!order.length || (auto && task.status !== 'downloading') ||
+      task.status === 'canceled' || task.status === 'failed' || task.status === 'done') return false;
 
   // 记住这个任务试过哪些线路，避免换线绕一圈又回到刚放弃的那条
   var tried = (task.triedRoutes || []).slice();
@@ -1282,6 +1423,14 @@ async function doSwitchRoute(task, prefix, auto) {
   return true;
 }
 
+function forgetDisk(task) {
+  task.disk = false;
+  task.committed = 0;
+  ensureOffscreen().then(function (ready) {
+    if (ready) segSend({type:'seg-discard',id:task.id});
+  });
+}
+
 function cancelTask(task) {
   if (!task) return;
   var dlId = task.downloadId;
@@ -1290,8 +1439,10 @@ function cancelTask(task) {
     callExt(EXT.downloads.cancel, EXT.downloads, [dlId]);
   }
   if (task.segmented) abortSeg(task);
+  if (task.blobUrl) { revokeBlob(task.blobUrl); task.blobUrl = ''; }
   task.segmented = false;
   task.downloadId = 0;
+  if (task.disk) forgetDisk(task);
   task.status = 'canceled';
   task.error = '已取消';
   task.speed = 0;
@@ -1359,6 +1510,8 @@ async function pauseTask(task) {
 
 async function resumeTask(task) {
   if (!task) return { ok: false, error: '任务不存在' };
+  task.busySince = 0;
+  task.busy = false;
   if (task.status !== 'paused') return { ok: false, error: '这个任务没有暂停' };
 
   if (task.segmented) {
@@ -1367,6 +1520,10 @@ async function resumeTask(task) {
     task.slow = false;
     task.slowSince = 0;
     task._sp = null;
+    task.retryAt = 0;
+    task.held = false;
+    task.error = '';
+    task.stalled = false;
     task._lastByteAt = Date.now();   // 暂停期间不算「卡住」，继续后重新计时
     segSend({ type: 'seg-resume', id: task.id });
     persist(); updateBadge();
@@ -1506,6 +1663,12 @@ async function startSegmented(task, route, settings, order) {
     task._lastByteAt = Date.now();
     task._lastRecv = 0;
     task.segLanes = 0;
+    task.retryAt = 0;
+    task.held = false;
+    task.stalled = false;
+    task.busy = false;
+    task.busySince = 0;
+    task.verifying = false;
     segTasks.set(task.id, task);
     /* 线路池：主线路排最前，其余按测速结果（order 已经排好序）。
      * 去重很重要 —— 同一条线路出现两次等于白占一个并发配额。 */
@@ -1523,7 +1686,7 @@ async function startSegmented(task, route, settings, order) {
     if (!pool.length) pool = [route];
     /* 换线/换池时的候选：download 中途要能把「剩余区间」整体挪到别的线路，
      * 所以这里连名字和地址一起留给后台用（off.js 那边只有地址，报不出线路名）。 */
-    task.segPool = pool.slice(0, 12).map(function (r) {
+    task.segPool = pool.map(function (r) {
       return { name: r.name, prefix: r.prefix, url: routeUrl(r, task.url) };
     });
     task.segTried = [];
@@ -1531,8 +1694,12 @@ async function startSegmented(task, route, settings, order) {
      * 不再靠「没试过就排前面」轮换 —— 轮换会把刚证明很慢的线路又请回来。 */
     task.segLive = {};
     /* 每线连接数：Chrome 同域上限 6，设 4 留两条给页面/接口，4 条线并行就是 16 路。 */
-    task.segThreads = Math.max(2, Math.min(6, settings.threads || LANE_CONC_DEFAULT));
-    var lanes = laneUrls(task.segPool, LANE_POOL_MAX, task);
+    task.segThreads = Math.max(2, Math.min(task.peak ? 2 : 6, settings.threads || LANE_CONC_DEFAULT));
+    var lanes = laneUrls(task.segPool, task.whole ? 1 : (task.peak ? 5 : 3), task);
+    // 只有前面的线路不可用时才用备用池，直连即使测速慢也保留一次机会。
+    var reserve = task.segPool.slice(lanes.length);
+    var direct = reserve.findIndex(function (r) { return r.prefix === ''; });
+    if (direct > 0) reserve.unshift(reserve.splice(direct, 1)[0]);
     task.segActive = lanes.map(function (x) { return x.prefix; });
     segSend({
       type: 'seg-start',
@@ -1542,7 +1709,10 @@ async function startSegmented(task, route, settings, order) {
       name: task.name || '',
       url: lanes[0] && lanes[0].url ? lanes[0].url : routeUrl(route, task.url),
       urls: lanes,
+      reserves: task.whole ? [] : reserve.slice(0, 7),
       size: task.size || 0,
+      digest: task.expectedHash || '',
+      whole: task.whole, disk: !!task.disk,
       threads: task.segThreads
     });
     persist();
@@ -1603,7 +1773,7 @@ function pickSegNext(task, targetPrefix, opt) {
 }
 
 function rotateSeg(task, targetPrefix, opt) {
-  if (!task || !task.segmented) return false;
+  if (!task || !task.segmented || task.whole) return false;
   var prevPrefix = task.routePrefix;
   var next = pickSegNext(task, targetPrefix, opt);
   if (!next) return false;
@@ -1656,8 +1826,8 @@ function abortSeg(task) {
   segSend({ type: 'seg-abort', id: task.id });
 }
 
-function revokeBlob(url) {
-  segSend({ type: 'seg-revoke', url: url });
+function revokeBlob(url, keep) {
+  segSend({ type: 'seg-revoke', url: url, keep:!!keep });
 }
 
 function onSegProgress(m) {
@@ -1668,12 +1838,45 @@ function onSegProgress(m) {
     task._lastByteAt = Date.now();
   }
   task.received = m.received || 0;
+  if (task.disk && m.committed > (task.committed || 0)) {
+    task.committed = m.committed;
+    if (!task.lastCheckpoint || Date.now() - task.lastCheckpoint > 1500) {
+      task.lastCheckpoint = Date.now();
+      saveDiskQueue().catch(function () {});
+    }
+  }
+  if (m.held && task.status === 'downloading') {
+    task.status = 'paused';
+    task.held = true;
+    task.retryAt = 0;
+    task.stalled = false;
+    task.speed = 0;
+    task.error = task.disk ? '线路暂不可用，已保留磁盘分片' : '线路暂不可用，已保留分片。稍后点继续，请勿关闭浏览器。';
+    persist();
+    updateBadge();
+    pump();
+    return;
+  }
+  task.retryAt = m.retryAt || 0;
+  task.stalled = !!task.retryAt || Date.now() - task._lastByteAt >= 12000;
   if (m.total) { task.total = m.total; if (!task.size) task.size = m.total; }
+  if (m.verifying) {
+    task.verifying = true;
+    task.busy = false;
+    task.stalled = false;
+    task.speed = 0;
+    return;
+  }
   /* 多线路并发的实时状态：界面要能看出「现在是 4 条线一起跑」，
    * 而不是像以前那样只能看到一个线路名、以为另外几条没在干活。 */
   if (m.lanes && m.lanes.length) {
     var live = m.lanes.filter(function (x) { return !x.dead; });
     task.segLanes = live.length;
+    task.segActive = m.lanes.map(function (x) { return x.p; });
+    if (live.length && !live.some(function (x) { return x.p === task.routePrefix; })) {
+      task.routePrefix = live[0].p;
+      task.route = live[0].n;
+    }
     task.segLaneInfo = live.map(function (x) {
       return { name: x.n, bps: x.bps || 0, on: x.on || 0 };
     });
@@ -1681,13 +1884,20 @@ function onSegProgress(m) {
      * 记「峰值」但不迷信峰值 —— 掉到峰值的 40% 以下就把旧峰值作废
      * （镜像经常是首包爆发几 MB/s、随后被限到几十 KB/s，那种峰值不能当依据）。 */
     task.segLive = task.segLive || {};
+    task.laneRates = {};
     m.lanes.forEach(function (x) {
       if (typeof x.p !== 'string') return;
       var v = x.bps || 0;
+      task.laneRates[x.p] = v;
       if (!v) return;
       var pv = task.segLive[x.p] || 0;
       if (v > pv || v < pv * 0.4) task.segLive[x.p] = v;
     });
+  }
+  if (task.stalled || task.held) {
+    task.busy = true;
+    task.speed = 0;
+    return;
   }
   if (typeof m.speed === 'number' && m.speed > 0) {
     task.speed = m.speed;
@@ -1702,6 +1912,17 @@ async function onSegDone(m) {
   if (!task) { revokeBlob(m.url); return; }
   segTasks.delete(m.id);
   task.segmented = false;
+  if ((task.expectedHash && m.hash !== task.expectedHash) || (task.size && m.total !== task.size)) {
+    revokeBlob(m.url);
+    task.status = 'failed';
+    task.error = '文件校验失败，未保存，请换线重试';
+    finishOne();
+    return;
+  }
+  if (task.expectedHash) task.check = 'SHA-256 通过';
+  task.measuredLanes = !!(m.samples && m.samples.length);
+  await rememberLanes(task, m.samples);
+  task.verifying = false;
   task.blobUrl = m.url;
   if (m.total) { task.total = m.total; task.size = task.size || m.total; }
   try {
@@ -1719,8 +1940,21 @@ async function onSegDone(m) {
     activeIds.set(id, task);
     persist();
   } catch (e) {
-    revokeBlob(m.url);
+    revokeBlob(m.url, task.disk);
     task.blobUrl = '';
+    if (task.disk) {
+      task.status = 'paused';
+      task.speed = 0;
+      task.error = '保存失败，分片已保留。检查磁盘后点继续';
+      persist(); updateBadge(); pump();
+      return;
+    }
+    if (task.expectedHash) {
+      task.status = 'failed';
+      task.error = '校验通过但浏览器未能保存文件';
+      finishOne();
+      return;
+    }
     task.segFailed = true;          // 这个文件以后走单连接，别反复折腾
     task.status = 'queued';
     task.received = 0;
@@ -1729,19 +1963,26 @@ async function onSegDone(m) {
   }
 }
 
-/* 卡死看门狗：分片下载 5 秒没进一个字节就换线路。
- * 光靠「速度低」是发现不了的 —— 速度事件本身就是「有字节进来」才有的，
- * 真卡住的时候一条消息都没有，judgeSlow 根本不会被调用。 */
-var SEG_STALL_MS = 5000;
+// 分片超时由 off.js 按连接处理，后台不再在慢首包期间反复重建整池。
 setInterval(function () {
   var now = Date.now();
   segTasks.forEach(function (task) {
-    if (!task || task.status !== 'downloading' || !task.segmented) return;
-    if (!task._lastByteAt) { task._lastByteAt = now; return; }
-    if (now - task._lastByteAt < SEG_STALL_MS) return;
-    if ((task.routeRotations || 0) >= MAX_SEG_ROTATIONS) return;
-    task._lastByteAt = now;      // 先重置，换线不成功也别每 2 秒触发一次
-    rotateSeg(task, null);
+    if (task.status !== 'downloading' || task.verifying || !task._lastByteAt ||
+        (task.total && task.received >= task.total)) return;
+    var idle = now - task._lastByteAt;
+    if (idle >= 8000 && !task.retryAt && !task.whole) {
+      task.busy = true;
+      tryFasterLane(task).catch(function () {});
+    }
+    if (idle >= 12000) {
+      task.stalled = task.busy = true;
+      task.speed = 0;
+    }
+    if (task.whole && idle >= 30000) {
+      // 单连接校验模式不能拼接两次响应，沿用断线重试上限并重选线路。
+      segSend({ type: 'seg-abort', id: task.id });
+      onSegError({ id: task.id, message: '单连接长时间无响应，请改用客户端或稍后重试' });
+    }
   });
 }, 2000);
 
@@ -1750,6 +1991,36 @@ function onSegError(m) {
   if (!task) return;
   segTasks.delete(m.id);
   task.segmented = false;
+  task.verifying = false;
+  rememberLanes(task,m.samples).catch(function () {});
+  if (task.disk && !m.integrity && (m.committed || (task.committed && m.diskFailure))) {
+    task.status = 'paused';
+    task.speed = 0;
+    task.received = task.committed = m.committed || task.committed;
+    task.error = m.diskFailure ? '暂存空间不足，清理后继续' : '磁盘分片已保留，稍后继续';
+    persist(); updateBadge(); pump();
+    return;
+  }
+  if (task.disk) forgetDisk(task);
+  if (task.whole && !m.integrity && ++task.tries < ((settingsCache || DEFAULT_SETTINGS).maxRetries || 4)) {
+    task.routeIdx++;
+    task.status = 'queued';
+    task.received = 0;
+    task.speed = 0;
+    pump();
+    return;
+  }
+  if (m.integrity || task.whole) {
+    task.status = 'failed';
+    task.speed = 0;
+    task.error = m.message || '文件校验失败，未保存，请换线重试';
+    if (m.integrity && (settingsCache || DEFAULT_SETTINGS).notify) {
+      notifyDone('校验失败，未保存', task.name + ' · ' + task.error);
+    }
+    noteRoute(task.routePrefix, false, 0);
+    finishOne();
+    return;
+  }
   task.segFailed = true;           // 镜像不支持 Range 之类，退回单连接
   noteRoute(task.routePrefix, false, 0);
   task.status = 'queued';
@@ -1814,11 +2085,14 @@ function pathWithExt(path, name) {
 
 /* 文件名的最后一道保险：别的扩展能改我们的名字，我们也能把自己的名字改回来。
  * 只认自己发起的下载（地址登记表或 byExtensionId === 本扩展），其余一律
- * suggest({ filename: item.filename }) 原样放行，不去干扰别人的下载。 */
+ * suggest() 原样放行，不去干扰别人的下载。 */
 try {
   if (EXT.downloads && EXT.downloads.onDeterminingFilename) {
     EXT.downloads.onDeterminingFilename.addListener(function (item, suggest) {
-      if (!item) { suggest(); return false; }
+      if (!item || (item.byExtensionId && item.byExtensionId !== EXT.runtime.id) ||
+          (takeoverPaused() && item.byExtensionId !== EXT.runtime.id && !/^blob:|^data:/.test(item.url))) {
+        suggest(); return false;
+      }
       var rec = wantNames.get(normDlUrl(item.url || '')) || null;
       if (!rec && item.byExtensionId && item.byExtensionId === EXT.runtime.id) {
         var t = null;
@@ -1830,7 +2104,7 @@ try {
       if (rec && rec.name) {
         suggest({ filename: rec.name, conflictAction: rec.conflict || 'uniquify' });
       } else {
-        suggest({ filename: item.filename });
+        suggest();
       }
       return false;
     });
@@ -1852,6 +2126,7 @@ async function mirrorAssetToGithub(u) {
     if (!/^https?:$/.test(url.protocol)) return '';
     if (!/\/releases\/download\//i.test(url.pathname)) return '';
     var s = await getSettings();
+    if ((await EXT.storage.local.get('takeoverUntil')).takeoverUntil > Date.now()) return '';
     if (!isMirrorHost(url.host, s)) return '';
     var gh = ghCanonical(url.href);
     if (!gh || gh === url.href) return '';
@@ -1881,12 +2156,12 @@ function notifyAutoDownload(gh) {
 try {
   if (EXT.downloads && EXT.downloads.onCreated) {
     EXT.downloads.onCreated.addListener(function (item) {
-      if (!item || !item.url || item.id == null) return;
+      if (!item || !item.url || item.id == null || item.byExtensionId) return;
       var key = normDlUrl(item.url);
       if (ourDownloadUrls.has(key)) return;
       if (isOurRouteUrl(item.url)) return;
       mirrorAssetToGithub(item.url).then(function (gh) {
-        if (!gh) return;
+        if (!gh || takeoverPaused()) return;
         callExt(EXT.downloads.cancel, EXT.downloads, [item.id]);
         callExt(EXT.downloads.erase, EXT.downloads, [{ id: item.id }]);
         enqueue([{ url: gh }]);
@@ -1907,6 +2182,84 @@ function extDownload(opts) {
       resolve(id);
     });
   });
+}
+
+function normalizedDigest(value) {
+  var m = /^(?:sha256:)?([a-f0-9]{64})$/i.exec(value || '');
+  return m ? m[1].toLowerCase() : '';
+}
+
+// 直接点击文件、右键菜单和旧队列可能没有经过 Release 列表。
+var metadataRequests = new Map();
+function officialMetadata(path, settings) {
+  var prev = metadataRequests.get(path);
+  if (prev && Date.now() - prev.ts < 60000) return prev.promise;
+  var headers = { Accept: 'application/vnd.github+json' };
+  if (settings.token) headers.Authorization = 'Bearer ' + settings.token;
+  var ctrl = new AbortController();
+  var timer = setTimeout(function () { ctrl.abort(); }, 4500);
+  var promise = fetch(API_BASE + path, { headers: headers, signal: ctrl.signal, redirect: 'error' })
+    .then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+    .finally(function () { clearTimeout(timer); });
+  if (metadataRequests.size >= 32) metadataRequests.delete(metadataRequests.keys().next().value);
+  metadataRequests.set(path, { ts: Date.now(), promise: promise });
+  return promise;
+}
+
+function assetInfo(task) {
+  var p = parseAssetUrl(task.url);
+  if (!p || ![p.owner, p.repo].every(function (v) {
+    return /^[a-zA-Z0-9_.-]+$/.test(v) && v !== '.' && v !== '..';
+  })) return null;
+  p.slug = p.owner + '/' + p.repo;
+  return p;
+}
+
+async function prepareAsset(task, settings) {
+  var p = assetInfo(task);
+  if (!p || task.metadataReady) return;
+  if (settings.verify !== false && (!task.digest || !task.size)) {
+    var rel = await officialMetadata('/repos/' + p.slug + '/releases/tags/' + encodeURIComponent(p.tag), settings);
+    var asset = rel && (rel.assets || []).find(function (a) { return a.name === p.asset; });
+    if (asset) {
+      task.digest = normalizedDigest(asset.digest) || task.digest;
+      task.size = asset.size || task.size;
+      task.total = task.size;
+    }
+    if (rel) task.intro = String(rel.body || '').slice(0, 600);
+  }
+  task.metadataReady = true;
+}
+
+var savedLinks = new Map();
+async function saveProjectInfo(task) {
+  var p = assetInfo(task);
+  if (!p) return;
+  var settings = await getSettings();
+  if (settings.projectInfo === false) return;
+  var dir = task.path.slice(0, task.path.lastIndexOf('/') + 1);
+  var home = 'https://github.com/' + p.slug;
+  var link = dir + p.owner + '-' + p.repo + '-仓库.html';
+  function save(filename, type, data) {
+    var url = 'data:text/' + type + ';charset=utf-8,' + encodeURIComponent(data);
+    markOurDownload(url, filename, 'uniquify');
+    return extDownload({ filename: filename, url: url, conflictAction: 'uniquify', saveAs: false });
+  }
+  // 浏览器可移植快捷方式。目标只取已验证的 GitHub 仓库名，禁止作者文本进入 HTML。
+  if (!savedLinks.has(link)) {
+    var target = home + (settings.ghBoost ? '?ghdl_original=1' : '');
+    var shortcut = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">' +
+      '<meta http-equiv="refresh" content="0;url=' + target + '"><title>' + p.slug +
+      '</title><a href="' + target + '">打开 ' + p.slug + '</a>';
+    savedLinks.set(link, save(link, 'html', shortcut).catch(function (e) { savedLinks.delete(link); throw e; }));
+  }
+  await savedLinks.get(link);
+  var repo = await officialMetadata('/repos/' + p.slug, settings);
+  var intro = (repo && repo.description) || task.intro || '未获取到简介，请打开仓库查看 README。';
+  var text = [p.slug, intro, '', '仓库：' + home, '版本：' + p.tag, '原文件：' + p.asset,
+    '原链：' + originalAsset(task.url), '大小：' + task.received + ' 字节',
+    '校验：' + task.check, '发布摘要：' + (task.digest || '无')].join('\r\n');
+  await save(task.path + '.项目说明.txt', 'plain', '\uFEFF' + text);
 }
 
 async function enqueue(items) {
@@ -1934,6 +2287,8 @@ async function enqueue(items) {
         tag: it.tag || p.tag,
         asset: it.asset || p.asset
       }, settings),
+      digest: normalizedDigest(it.digest),
+      intro: it.intro || "",
       size: it.size || 0,
       received: 0,
       total: it.size || 0,
@@ -1956,8 +2311,9 @@ async function pump() {
   pumping = true;
   try {
     var settings = await getSettings();
-    var limit = Math.max(1, Math.min(6, settings.concurrency || 2));
+    var limit = eveningMode(settings) ? 1 : Math.max(1, Math.min(6, settings.concurrency || 2));
     while (true) {
+      if (tasks.some(function (t) { return t.status === 'downloading' && t.busy; })) limit = 1;
       var running = tasks.filter(function (t) { return t.status === 'downloading' || t.status === 'probing'; }).length;
       if (running >= limit) break;
       var next = tasks.filter(function (t) { return t.status === 'queued'; })[0];
@@ -1973,7 +2329,18 @@ async function pump() {
 
 async function startTask(task, settings) {
   try {
-    var order = await routesForFile(task.url, settings);
+    var oldSize = task.size, oldDigest = task.digest;
+    var results = await Promise.all([routesForFile(task.url, settings), prepareAsset(task, settings)]);
+    if (task.disk && (oldSize !== task.size || (oldDigest && oldDigest !== task.digest))) {
+      forgetDisk(task);
+      task.status = 'failed';
+      task.error = '文件版本发生变化，请重新扫描后下载';
+      finishOne();
+      return;
+    }
+    var order = results[0];
+    task.expectedHash = settings.verify !== false ? task.digest : '';
+    task.check = settings.verify === false ? '已关闭哈希校验' : '无 SHA-256 摘要';
     if (!order.length) throw new Error('没有可用线路');
     // 选线期间用户可能点了暂停/取消：别把它又拽回「下载中」
     if (task.status !== 'probing') { updateBadge(); pump(); return; }
@@ -1986,11 +2353,20 @@ async function startTask(task, settings) {
     }
     var size0 = task.size || task.total || 0;
     var segCap0 = (settings.segMaxMB || 512) * 1024 * 1024;
-    var willSeg = settings.segEnabled !== false && !task.segFailed &&
-      size0 > 1024 * 1024 && size0 <= segCap0;
+    task.evening = eveningMode(null);
+    task.peak = eveningMode(settings);
+    var segmented = settings.segEnabled !== false && !task.segFailed && size0 > 1024 * 1024;
+    task.disk = !!task.disk || (segmented && size0 > segCap0 && settings.diskSegments !== false &&
+      size0 <= 256 * 1024 * 1024 * 1024 && /^https:\/\/github\.com\/[^?#]+$/.test(task.url));
+    var willSeg = task.disk || (segmented && size0 <= segCap0);
+    // 非分片任务同样给 GitHub 直连一次机会，避免重试次数用尽仍只访问镜像。
+    if (!willSeg && task.tries > 0 && task.tries + 1 >= (settings.maxRetries || 4) && !task.triedDirect) {
+      route = order.find(function (r) { return r.prefix === ''; }) || route;
+    }
+    if (route.prefix === '') task.triedDirect = true;
     // 分片下载自带失败回退（发不出 Range 会自动改单连接），不必再单独探一字节；
     // 省掉这次往返，批量下载的启动能快好几百毫秒。
-    var check = (settings.autoProbe && !willSeg) ? await preflight(route, task.url) : { ok: true };
+    var check = (settings.autoProbe && !willSeg && !task.expectedHash) ? await preflight(route, task.url) : { ok: true };
     if (task.status !== 'probing') { updateBadge(); pump(); return; }
     if (!check.ok) {
       task.error = '线路 ' + route.name + '：' + (check.code === 'html' ? '返回网页而非文件' : check.code);
@@ -2019,10 +2395,14 @@ async function startTask(task, settings) {
     task.routePrefix = route.prefix;
     task.status = 'downloading';
     task.slow = false;
+    task.error = '';
     task.slowSince = 0;
     task._sp = null;
     // 能分片就分片：多线程拉同一文件，小文件走浏览器单连接就好
-    if (willSeg) {
+    task.stalled = false;
+    task.retryAt = 0;
+    task.whole = !!task.expectedHash && !willSeg;
+    if (willSeg || task.expectedHash) {
       if (await startSegmented(task, route, settings, order)) {
         if (task.pauseWanted) {
           task.pauseWanted = false;
@@ -2033,7 +2413,9 @@ async function startTask(task, settings) {
         return;
       }
     }
+    if (task.disk || task.expectedHash) throw new Error('无法启动分片或校验，请重新加载扩展或使用客户端');
     var dlUrl = routeUrl(route, task.url);
+    task._lastByteAt = Date.now();
     var dlName = pathWithExt(task.path, task.name);
     var dlConflict = task.tries > 0 ? 'overwrite' : 'uniquify';
     markOurDownload(dlUrl, dlName, dlConflict);   // 这条是我们自己发起的：onCreated 兜底千万别拦
@@ -2091,6 +2473,14 @@ function syncProgress() {
       if (typeof d.bytesReceived === 'number' && d.bytesReceived !== task.received) {
         task.received = d.bytesReceived;
         sampleSpeed(task, task.received);
+      } else if (!task.blobUrl && task._lastByteAt && Date.now() - task._lastByteAt >= 15000) {
+        task.speed = 0;
+        task.busy = task.stalled = true;
+        // 浏览器托管的任务换线会丢进度，只有 0 字节时才自动切换。
+        if (!task.received && !d.paused && !task.switching && (task.routeTries || 0) < MAX_ROUTE_TRIES) {
+          task._lastByteAt = Date.now();
+          switchRoute(task, null, true);
+        }
       }
     });
   });
@@ -2110,16 +2500,35 @@ function handleChange(delta) {
   }
   if (delta.state && delta.state.current === 'complete') {
     activeIds.delete(delta.id);
-    task.status = 'done';
-    task.received = task.total || task.size;
-    noteRoute(task.routePrefix, true, task.bestSpeed || 0);
+    task.downloadId = 0;
     task.speed = 0;
     task.slow = false;
-    task.downloadId = 0;
+    task.busy = false;
     if (task.blobUrl) { revokeBlob(task.blobUrl); task.blobUrl = ''; }
-    markDownloaded(task);          // 记进历史，列表里这一行显示「已下载」
-    doneSince++;
-    finishOne();
+    // 浏览器单连接可能只报告 complete，没有推送最后的字节数。
+    callExt(EXT.downloads.search, EXT.downloads, [{ id: delta.id }], function (err, list) {
+      if (task.status === 'canceled') return;
+      var file = !err && list && list[0];
+      var actual = file && file.fileSize >= 0 ? file.fileSize :
+        (file && file.bytesReceived > 0 ? file.bytesReceived : task.total);
+      if (task.size && (actual > 0 || (file && file.fileSize === 0)) && actual !== task.size) {
+        task.status = 'failed';
+        task.error = '文件长度不符，请删除不完整文件并换线重试';
+        noteRoute(task.routePrefix, false, 0);
+        finishOne();
+        return;
+      }
+      task.status = 'done';
+      task.received = actual || task.total || task.size;
+      if (!task.measuredLanes) noteRoute(task.routePrefix, true, task.bestSpeed || 0);
+      saveProjectInfo(task).catch(function () {
+        task.error = '附档保存失败';
+        persist();
+      });
+      markDownloaded(task);
+      doneSince++;
+      finishOne();
+    });
     return;
   }
   if (delta.state && delta.state.current === 'interrupted') {
@@ -2135,6 +2544,16 @@ function handleChange(delta) {
       return;
     }
     activeIds.delete(delta.id);
+    task.downloadId = 0;
+    var keepDisk = task.disk && err !== 'USER_CANCELED';
+    if (task.blobUrl) { revokeBlob(task.blobUrl, keepDisk); task.blobUrl = ''; }
+    if (keepDisk) {
+      task.status = 'paused';
+      task.speed = 0;
+      task.error = '保存中断，分片已保留。检查目录后点继续';
+      persist(); updateBadge(); pump();
+      return;
+    }
     var settingsP = getSettings();
     settingsP.then(function (settings) {
       // 用户主动取消 / 磁盘满，重试没意义
@@ -2284,10 +2703,12 @@ function bgDispatch(msg, sender, respond) {
         case 'state':
           syncProgress();       // 打开界面时顺手刷一次单连接进度
           respond({
-            tasks: tasks.slice(-50).map(function (t) {
+            tasks: tasks.filter(function(t,i){return i>=tasks.length-50 || !['failed','done','canceled'].includes(t.status);}).map(function (t) {
               return {
                 id: t.id, name: t.name, path: t.path, url: t.url, size: t.size, received: t.received,
                 total: t.total, status: t.status, route: t.route, error: t.error,
+                peak:!!t.peak, disk:!!t.disk, committed:t.committed || 0, held: !!t.held, stalled: !!t.stalled, retryAt: t.retryAt || 0,
+                whole: !!t.whole, verifying: !!t.verifying, busy: !!t.busy, check: t.status === 'done' ? t.check : '',
                 speed: t.speed || 0, slow: !!t.slow, segmented: !!t.segmented,
                 boosting: !!t.boosting, boostCount: t.boostCount || 0,
                 routeRotations: t.routeRotations || 0,
@@ -2352,6 +2773,7 @@ function bgDispatch(msg, sender, respond) {
           break;
         case 'cancel-all':
           tasks.forEach(function (t) {
+            if (t.disk && ['queued','probing','downloading','paused'].includes(t.status)) forgetDisk(t);
             if (t.status === 'queued' || t.status === 'probing') { t.status = 'canceled'; t.error = '已取消'; }
             if (t.status === 'downloading' || t.status === 'paused') {
               if (t.segmented) abortSeg(t);
@@ -2446,26 +2868,68 @@ try {
 } catch (e) {}
 
 /* 重启后恢复队列（Service Worker 被回收也尽量不丢） */
-(async function restore() {
+async function restoreTasks() {
   try {
-    var got = await EXT.storage.session.get('tasks');
-    if (got && Array.isArray(got.tasks) && got.tasks.length) {
-      tasks = got.tasks;
-      tasks.forEach(function (t) {
-        // 老版本可能把镜像地址存进了队列（会拼成镜像套镜像），恢复时统一纠正
-        if (t && t.url) t.url = ghCanonical(t.url);
-        // 暂停的任务也一起重排：downloadId 已经跟 Service Worker 一起丢了，
-        // 留着 paused 状态用户点「继续」也只能从头来，不如直接接着下。
-        if (t && (t.status === 'downloading' || t.status === 'probing' || t.status === 'paused')) {
-          t.status = 'queued';
-          t.downloadId = 0;
-        }
+    var disk = (await EXT.storage.local.get('diskQueue')).diskQueue || [];
+    var got = EXT.storage.session ? await EXT.storage.session.get('tasks') : {};
+    var saved = (got && Array.isArray(got.tasks)) ? got.tasks.filter(Boolean) : [];
+    disk.forEach(function (row) {
+      if (!saved.some(function (t) {return t.id === row.id;})) saved.push(row);
+    });
+    if (!saved.length) return;
+    var running = new Map();
+    if (!SEG_INLINE && saved.some(function (t) { return t.segmented; }) && await hasOffscreen()) {
+      var states = await new Promise(function (resolve) {
+        callExt(EXT.runtime.sendMessage, EXT.runtime, [{ target: 'offscreen', type: 'seg-state' }],
+          function (err, data) { resolve(!err && Array.isArray(data) ? data : []); });
       });
-      updateBadge();
-      pump();
+      states.forEach(function (state) { running.set(state.id, state); });
     }
+    saved.forEach(function (t) {
+      if (t.url) t.url = ghCanonical(t.url);
+      if (!['downloading', 'probing', 'paused'].includes(t.status)) return;
+      var state = running.get(t.id);
+      if (t.segmented && state) {
+        t.status = state.paused ? 'paused' : 'downloading';
+        t.received = t._lastRecv = state.received;
+        t._lastByteAt = Date.now();
+        t.speed = 0;
+        t.held = state.held;
+        t.retryAt = state.retryAt;
+        t.verifying = state.verifying;
+        segTasks.set(t.id, t);
+        return;
+      }
+      if (t.disk && !t.downloadId) {
+        t.status = 'paused';
+        t.received = t.committed || 0;
+        t.segmented = t.held = t.verifying = t.stalled = false;
+        t.retryAt = t.speed = 0;
+        t.error = '磁盘暂存 · 点继续恢复';
+        return;
+      }
+      // 暂停中的浏览器下载仍有独立的 downloadId，不应再次发起下载。
+      if (t.downloadId && (t.status === 'paused' || t.status === 'downloading')) {
+        activeIds.set(t.downloadId, t);
+        return;
+      }
+      if (t.segmented && t.status === 'paused' && t.received) {
+        t.error = '浏览器已释放分片，点继续将重新下载';
+        t.received = 0;
+      }
+      t.segmented = t.held = t.stalled = t.verifying = false;
+      t.retryAt = 0;
+      t.downloadId = 0;
+      if (t.status !== 'paused') t.status = 'queued';
+    });
+    tasks = saved.concat(tasks.filter(function (item) {
+      return !saved.some(function (t) {return item.id === t.id;});
+    }));
+    updateBadge();
+    pump();
   } catch (e) {}
-})();
+}
+restoreTasks();
 
 /* 启动时把线路池刷一遍（走缓存，12 小时内不重复请求），顺手恢复线路健康度 */
 (async function boot() {

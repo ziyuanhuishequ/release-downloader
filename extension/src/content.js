@@ -65,6 +65,7 @@
     '.tg.on{background:#1A1E30;color:#FFF3DC}',
     '.cnt{margin-left:auto;font-size:11.5px;color:#5B5F70}',
     '.list{overflow:auto;flex:1;padding:4px 0}',
+    '.source-link{background:transparent;color:#792e19;border:0;cursor:pointer;font-size:11px;padding:1px;text-decoration:underline;white-space:nowrap}',
     '.row{display:flex;align-items:flex-start;gap:8px;padding:6px 10px;border-bottom:1px dashed #E6DCC6;cursor:pointer}',
     '.row:hover{background:#FFF7E6}',
     '.row.sel{background:#FFF1DE}',
@@ -140,9 +141,9 @@
     '.fl{padding:6px 10px;background:#EAFBF4;border-bottom:2px solid #1A1E30;font-size:11.5px;font-weight:700;color:#087458;line-height:1.4}',
     '.fl.bad{background:#FDEBE5;color:#782814}',
     // 顶部「发现新版本」横幅：一眼能看到，不挡操作
-    '.upd{display:flex;align-items:center;gap:7px;padding:6px 10px;background:#FFECBE;border-bottom:2px solid #1A1E30;font-size:11.5px;color:#965C06;font-weight:700}',
+    '.upd{display:flex;align-items:center;gap:7px;padding:9px 10px;background:#FFC94D;border-bottom:3px solid #1A1E30;font-size:12px;color:#1A1E30;font-weight:800}',
     '.upd .u1{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-    '.upd .ub{border:2px solid #1A1E30;background:#FF6A3D;color:#fff;font-size:11px;font-weight:800;padding:1px 7px;cursor:pointer;font-family:inherit;white-space:nowrap}',
+    '.upd .ub{border:2px solid #1A1E30;background:#1A1E30;color:#fff;font-size:12px;font-weight:800;padding:4px 8px;cursor:pointer;font-family:inherit;white-space:nowrap}',
     '.upd .ub:hover{background:#FF7E55}',
     '.upd .ux{border:none;background:none;color:#965C06;font-size:15px;line-height:1;cursor:pointer;padding:0 1px;font-family:inherit}',
     // 筛选栏右侧的「全选 / 清空」
@@ -179,6 +180,15 @@
   try {
     EXT.storage.local.get('extUpdSkip').then(function (r) {
       if (r && r.extUpdSkip) { state.updSkip = r.extUpdSkip; if (state.host) render(); }
+    });
+  } catch (e) {}
+
+  try {
+    EXT.storage.onChanged.addListener(function (changes,area) {
+      if (area !== 'local' || (!changes.extUpd && !changes.extUpdSkip)) return;
+      if (changes.extUpd) state.upd = changes.extUpd.newValue || null;
+      if (changes.extUpdSkip) state.updSkip = changes.extUpdSkip.newValue || '';
+      if (state.host) render();
     });
   } catch (e) {}
 
@@ -227,7 +237,8 @@
       if (!p || seen[p.asset]) return;
       seen[p.asset] = true;
       var box = a.closest('div.Box-row') || a.closest('li') || a.parentElement;
-      out.push({ name: p.asset, size: parseSizeText(sizeTextOf(box)), url: abs, type: '', downloads: 0 });
+      var hash = ((box && box.textContent) || '').match(/sha256:[a-f0-9]{64}\b/i);
+      out.push({ name: p.asset, approximate: true, digest: hash && hash[0], size: parseSizeText(sizeTextOf(box)), url: abs, type: '', downloads: 0 });
     });
     return out;
   }
@@ -364,7 +375,13 @@
       return t.status === 'downloading' || t.status === 'probing' ||
         t.status === 'queued' || t.status === 'paused';
     });
-    if (!live.length) return '';
+    if (!live.length) {
+      var recent = list.filter(function (t) {
+        return (t.status === 'failed' || t.status === 'done') && t.url.indexOf('github.com/' + state.repo + '/') >= 0;
+      }).pop();
+      return recent ? '<div class="fl' + (recent.error ? ' bad' : '') + '">' +
+        esc(recent.name) + ' · ' + esc(recent.error || recent.check || '已完成') + '</div>' : '';
+    }
     var running = live.filter(function (t) { return t.status !== 'paused'; });
     var pausedN = live.length - running.length;
     var spd = running.reduce(function (s, t) { return s + (t.speed || 0); }, 0);
@@ -372,13 +389,18 @@
       (running.length ? '正在下载 ' + running.length + ' 个' : '任务已暂停') +
       (pausedN ? ' · ' + pausedN + ' 个已暂停' : '') +
       (spd ? '<span class="spd">共 ' + fmtSpeed(spd) + '</span>' : '') + '</div>';
+    var advice = congestionAdvice(live);
+    if (advice) html += '<div class="fl bad">' + esc(advice) + '</div>';
     live.slice(0, 6).forEach(function (t) {
       var total = t.total || t.size || 0;
       var pct = total > 0 ? Math.min(100, Math.round(t.received / total * 100)) : 0;
       var meta;
-      if (t.status === 'paused') meta = pct + '%';   // 「已暂停」由角标显示
+      if (t.status === 'paused') meta = t.held ? pct + '% · 已保留分片' : (t.error || pct + '%');   // 「已暂停」由角标显示
       else if (t.status === 'probing') meta = '选线中…';
       else if (t.status === 'queued') meta = '排队中';
+      else if (t.retryAt) meta = '等待重试 · ' + Math.max(0, Math.ceil((t.retryAt - Date.now()) / 1000)) + ' 秒';
+      else if (t.stalled) meta = '暂时无数据';
+      else if (t.verifying) meta = '校验 SHA-256…';
       else if (t.boosting) meta = '自动提速中…';
       else {
         meta = pct + '%';
@@ -390,9 +412,10 @@
       if (t.status === 'paused') flag = '<span class="qflag pause">已暂停</span>';
       else if (t.slow && t.status === 'downloading') flag = '<span class="qflag bad">速度慢</span>';
       else if (t.boosting) flag = '<span class="qflag ok">提速</span>';
-      else if (t.segmented && t.status === 'downloading') flag = '<span class="qflag">多线程</span>';
+      else if (!t.whole && t.segmented && t.status === 'downloading') flag = '<span class="qflag">多线程</span>';
 
-      var acts = '';
+      if (t.disk) flag += '<span class="qflag">磁盘分片</span>';
+      var acts = '<span data-url="' + esc(t.url) + '">' + linkButtons() + '</span>';
       if (t.status === 'paused') {
         acts += '<button class="lk2 go2" data-rs="' + esc(t.id) + '">继续</button>';
       } else {
@@ -420,6 +443,7 @@
   }
 
   function wireQueue(root) {
+    wireSourceLinks(root);
     root.querySelectorAll('[data-pz]').forEach(function (b) {
       b.addEventListener('click', async function () {
         b.textContent = '暂停中…';
@@ -542,7 +566,7 @@
           '<div class="cb"></div>' +
           '<div class="nm">' + esc(a.name) + '</div>' +
           '<span class="bd">' + esc(ss.text) + '</span>' +
-          '<div class="sz">' + (a.size ? fmtSize(a.size) : '—') + '</div>' +
+          linkButtons() + '<div class="sz">' + (a.size ? fmtSize(a.size) : '—') + '</div>' +
           '</div>';
       }).join('');
       body = '<div class="list">' + rows + '</div>';
@@ -592,8 +616,8 @@
           '</div>' +
           (updVisible() ? (
             '<div class="upd">' +
-              '<span class="u1">发现新版本 ' + esc(state.upd.tag) + '，当前 v' + esc(state.upd.cur) + '</span>' +
-              '<button class="ub" id="updGo">去升级</button>' +
+              '<span class="u1">发现新版本 v' + esc(state.upd.ver) + ' · 当前 v' + esc(state.upd.cur) + '</span>' +
+              '<button class="ub" id="updGo">立即更新</button>' +
               '<button class="ux" id="updX" title="这次不提醒">×</button>' +
             '</div>'
           ) : '') +
@@ -633,7 +657,7 @@
           '<svg viewBox="0 0 24 24" fill="none" stroke="#FFF3DC" stroke-width="2.6" stroke-linecap="square">' +
             '<path d="M12 3v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M4 19h16"/>' +
           '</svg>' +
-          (updVisible() ? '<span class="newv">新</span>' : '') +
+          (updVisible() ? '<span class="newv">更新</span>' : '') +
           '<span class="dot">' + (state.assets.length || '') + '</span>' +
         '</div>'
       )) +
@@ -828,7 +852,7 @@
       return {
         url: a.url,
         asset: a.name,
-        size: a.size,
+        size: a.approximate ? 0 : a.size, digest: a.digest,
         owner: state.owner,
         repo: state.repo.split('/')[1],
         tag: state.tag,
@@ -939,6 +963,7 @@
    * 以前只有镜像页会被接管，原生页面是浏览器单连接直下，大文件就会明显更慢。
    * 镜像页里 mirror.js 也挂了同样的监听，靠 defaultPrevented 保证不会重复处理。 */
   function takeNativeDownload(e) {
+    if (takeoverPaused()) return;
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     if (e.defaultPrevented) return;
     var a = e.target && e.target.closest && e.target.closest('a[href*="/releases/download/"]');
@@ -959,6 +984,7 @@
   /* 镜像页上点了 Release 资源链接：mirror.js 拦下来后走这里。
    * 不再只是「打开面板」——直接把点到的那个文件交给加速通道下载，一步到位。 */
   window.addEventListener('ghdl-open-panel', function (ev) {
+    if (takeoverPaused()) return;
     var d = (ev && ev.detail) || {};
     window.__ghdlAck = 1;              // 告诉 mirror.js 我们接住了，可以拦掉默认跳转
     state.open = true;
