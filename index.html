@@ -52,7 +52,7 @@
   <section class="hero wrap" id="top">
     <div class="hero-l">
       <p class="chip-row reveal">
-        <span class="chip chip-mint"><i class="dot"></i>v1.9.0 · 正式版</span>
+        <span class="chip chip-mint"><i class="dot"></i>扩展 v1.9.1 · 桌面 v1.9.0</span>
         <span class="chip">Windows / macOS</span>
         <span class="chip">浏览器扩展</span>
       </p>
@@ -203,15 +203,15 @@
         </ul>
 
         <div class="cta-row reveal">
-          <a class="btn btn-mint btn-lg" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip" download>
+          <a class="btn btn-mint btn-lg" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip" download>
             <span class="bi">⊞</span> Chrome / Edge 版
           </a>
-          <a class="btn btn-outline-light btn-lg" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.0-firefox.zip" download>
+          <a class="btn btn-outline-light btn-lg" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.1-firefox.zip" download>
             <span class="bi">⊞</span> Firefox 版
           </a>
         </div>
         <p class="fine light reveal">解压后在扩展管理页开启「开发者模式」→「加载已解压的扩展程序」
-          <br><b>1.9.0</b> 支持晚高峰选线、磁盘分片和新版提醒。</p>
+          <br><b>v1.9.1</b> 切换版本无需重复请求，设置页可查询 GitHub API 剩余额度。</p>
       </div>
 
       <figure class="win win-dark reveal">
@@ -303,8 +303,8 @@
         <img src="assets/icon.png" alt="" width="52" height="52">
         <div>
           <h2>下载 Release 下载助手</h2>
-          <p class="dl-meta">Windows / macOS / 浏览器扩展 · <b class="mono">v1.9.0</b> · 开源 MIT</p>
-          <p class="dl-meta"><a href="https://github.com/ziyuanhuishequ/release-downloader/releases/tag/v1.9.0" target="_blank" rel="noopener"><u>查看本次更新和速度对比 →</u></a></p>
+          <p class="dl-meta">Windows / macOS <b class="mono">v1.9.0</b> · 扩展 <b class="mono">v1.9.1</b> · 开源 MIT</p>
+          <p class="dl-meta"><a href="https://github.com/ziyuanhuishequ/release-downloader/releases/tag/ext-v1.9.1" target="_blank" rel="noopener"><u>查看扩展更新和限流解决办法 →</u></a></p>
         </div>
       </div>
 
@@ -321,16 +321,16 @@
           <span class="dl-size mono">4.3 MB</span>
           <span class="dl-go">下载 →</span>
         </a>
-        <a class="dl-item" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.0-chrome.zip" download>
+        <a class="dl-item" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip" download>
           <span class="dl-os">Chrome / Edge / 360</span>
           <span class="dl-name">浏览器扩展（Chromium）</span>
-          <span class="dl-size mono">126 KB</span>
+          <span class="dl-size mono">130 KB</span>
           <span class="dl-go">下载 →</span>
         </a>
-        <a class="dl-item" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.0-firefox.zip" download>
+        <a class="dl-item" href="assets/downloads/GitHub-Release-Downloader-Ext-v1.9.1-firefox.zip" download>
           <span class="dl-os">Firefox</span>
           <span class="dl-name">浏览器扩展（Firefox）</span>
-          <span class="dl-size mono">126 KB</span>
+          <span class="dl-size mono">130 KB</span>
           <span class="dl-go">下载 →</span>
         </a>
       </div>
@@ -375,6 +375,11 @@
       </details>
 
       <details class="reveal">
+        <summary>为什么等了一小时还提示请求频繁？</summary>
+        <p>匿名额度通常由同一公网 IP 的用户共享。请在「设置 → GitHub Token → 查询直连额度」查看官方额度和重置时间。扩展 v1.9.1 会区分镜像报错、权限不足和限流。限流时可以使用近期缓存，或点「打开 Release 页面」，展开目标版本的 Assets 后直接选择文件。</p>
+      </details>
+
+      <details class="reveal">
         <summary>扩展怎么安装？</summary>
         <p>下载 zip 解压到一个固定文件夹（别删），打开 <code>chrome://extensions</code>
         （Edge 是 <code>edge://extensions</code>）→ 右上角打开「开发者模式」→
@@ -384,7 +389,7 @@
 
       <details class="reveal">
         <summary>会上传我的仓库地址或 Token 吗？</summary>
-        <p>v1.9.0 只将 Token 发往官方 API。使用过旧版的用户建议撤销旧令牌并重新生成。下载和测速可能向第三方镜像发送仓库路径与文件名，请留意私有项目的保密要求。</p>
+        <p>当前版本只将 Token 发往官方 API。如果在 v1.9.0 之前填写过 Token，建议撤销旧令牌并重新生成。下载和测速可能向第三方镜像发送仓库路径与文件名，请留意私有项目的保密要求。</p>
       </details>
 
       <details class="reveal">
@@ -402,7 +407,7 @@
     <div class="foot-brand">
       <img src="assets/icon.png" alt="" width="28" height="28">
       <span>Release 下载助手</span>
-      <span class="mono foot-ver">v1.9.0</span>
+      <span class="mono foot-ver">桌面 v1.9.0 · 扩展 v1.9.1</span>
     </div>
     <nav class="foot-links" aria-label="页脚导航">
       <a class="bili" href="https://space.bilibili.com/175870152" target="_blank" rel="noopener" title="作者 B 站主页" aria-label="作者 B 站主页"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.6 3.2 9.7 6.3"/><path d="M17.4 3.2 14.3 6.3"/><rect x="2.8" y="6.4" width="18.4" height="14.2" rx="4"/><path d="M8.4 11v2.8"/><path d="M15.6 11v2.8"/></svg></a>
