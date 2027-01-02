@@ -442,13 +442,17 @@
 
   /* ---------- 数据 ---------- */
 
-  function fromTab(repo) {
-    if (st.tabId == null || st.pageRepo.toLowerCase() !== repo.toLowerCase()) return Promise.resolve(null);
-    return new Promise(function (resolve) {
-      callExt(EXT.tabs.sendMessage, EXT.tabs, [st.tabId, {type:'page-releases', repo:repo}], function (err, data) {
-        resolve(!err && data && data.repo === repo && data.releases && data.releases.length ? data : null);
-      });
-    });
+  async function fromTab(repo) {
+    if (st.tabId == null || st.pageRepo.toLowerCase() !== repo.toLowerCase()) return null;
+    var msg = {type:'page-releases', repo:repo};
+    var data;
+    try {
+      data = await EXT.tabs.sendMessage(st.tabId, msg);
+    } catch (e) {
+      if (await bgSend('restore-panel', {tabId:st.tabId}) !== true) return null;
+      try { data = await EXT.tabs.sendMessage(st.tabId, msg); } catch (err) { return null; }
+    }
+    return data && data.repo === repo && data.releases && data.releases.length ? data : null;
   }
 
   async function scan(force, pageOnly) {

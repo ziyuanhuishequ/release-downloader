@@ -651,10 +651,13 @@ var siteProbe = null;         // {ts, list:[{name,base,ok,ms}]}
  * 比只看 data-color-mode 少漏判。 */
 var LOOKS_GITHUB = /data-color-mode|fluid-icon|octolytics|<title>[^<]*GitHub/i;
 
-/* 这些路径必须留在真 GitHub：镜像没有登录态，跳过去只会白屏。
- * 注意：Chrome 对 DNR 正则有 2KB 编译内存上限，这里不能写太长（写成一大串
- * 可选路径会被整条拒掉，连带另一条重定向规则一起失效）。 */
-var BOOST_ALLOW_RE = '^https?://(?:www\\.)?github\\.com/(?:login|logout|signup|join|session|settings|account|[^/]+/[^/]+/releases/download|[^/]+/[^/]+\\?ghdl_original=1)(?:/|\\?|$)';
+// Chrome 限制的是每个正则编译后的内存。直连例外使用独立 URL 过滤器，避免整批规则被拒绝。
+var BOOST_DIRECT_FILTERS = DIRECT_GITHUB_PATHS.map(function (path) {
+  return '||github.com/' + path + '^';
+}).concat(['||github.com/*/releases/download^', '||github.com/*?ghdl_original=1', '||github.com/*&ghdl_original=1']);
+var BOOST_RULE_IDS = [DNR_REDIRECT_ID].concat(BOOST_DIRECT_FILTERS.map(function (_, i) {
+  return DNR_ALLOW_ID + i;
+}));
 
 /* 规则只匹配 main_frame（页面导航）：
  * - 页面里点链接、地址栏输入都会跳镜像
@@ -665,13 +668,14 @@ function boostRules(site) {
   var sub = site.kind === 'prefix'
     ? site.base + 'https://github.com/\\1'
     : site.base + '/\\1';
-  return [
-    {
-      id: DNR_ALLOW_ID,
+  return BOOST_DIRECT_FILTERS.map(function (filter, i) {
+    return {
+      id: DNR_ALLOW_ID + i,
       priority: 3,
       action: { type: 'allow' },
-      condition: { regexFilter: BOOST_ALLOW_RE, resourceTypes: ['main_frame'] }
-    },
+      condition: { urlFilter: filter, resourceTypes: ['main_frame'] }
+    };
+  }).concat([
     {
       id: DNR_REDIRECT_ID,
       priority: 2,
@@ -681,7 +685,7 @@ function boostRules(site) {
         resourceTypes: ['main_frame']
       }
     }
-  ];
+  ]);
 }
 
 async function applyBoost(enabled, site) {
@@ -692,7 +696,7 @@ async function applyBoost(enabled, site) {
   var s = site ? (typeof site === 'string' ? siteOfBase(site, null) : site) : null;
   try {
     await api.updateDynamicRules({
-      removeRuleIds: [DNR_REDIRECT_ID, DNR_ALLOW_ID],
+      removeRuleIds: BOOST_RULE_IDS,
       addRules: (enabled && s) ? boostRules(s) : []
     });
     return { ok: true };
@@ -709,14 +713,24 @@ async function syncMirrorScript(site) {
   var base = site ? (typeof site === 'string' ? site : site.base) : '';
   try {
     var cur = await EXT.scripting.getRegisteredContentScripts({ ids: [MIRROR_SCRIPT_ID] });
-    if (cur && cur.length) await EXT.scripting.unregisterContentScripts({ ids: [MIRROR_SCRIPT_ID] });
-    if (!base) return true;
+    if (!base) {
+      if (cur.length) await EXT.scripting.unregisterContentScripts({ ids: [MIRROR_SCRIPT_ID] });
+      return true;
+    }
     var spec = {
       id: MIRROR_SCRIPT_ID,
       matches: [siteBase(base) + '/*'],
       js: ['src/common.js', 'src/content.js', 'src/mirror.js'],
       runAt: 'document_idle'
     };
+    if (cur.length) {
+      if (String(cur[0].matches) === String(spec.matches) && String(cur[0].js) === String(spec.js)) return true;
+      if (EXT.scripting.updateContentScripts) {
+        await EXT.scripting.updateContentScripts([spec]);
+        return true;
+      }
+      await EXT.scripting.unregisterContentScripts({ ids: [MIRROR_SCRIPT_ID] });
+    }
     try {
       await reg([Object.assign({ persistAcrossSessions: true }, spec)]);
     } catch (e) {
@@ -726,6 +740,14 @@ async function syncMirrorScript(site) {
   } catch (e) {
     return false;
   }
+}
+
+// 先让镜像页可以挂载下载面板，再启用重定向。规则写入失败时恢复原注册。
+async function enableMirror(site, settings) {
+  if (!await syncMirrorScript(site)) return { error: '无法加载镜像页下载面板，请检查扩展的网站访问权限' };
+  var result = await applyBoost(true, site);
+  if (result.error) await syncMirrorScript(settings.ghBoost && settings.ghSiteCache || '');
+  return result;
 }
 
 /* 探活一个镜像：打一个真实仓库页，边读边判定，命中特征就断开。
@@ -820,9 +842,8 @@ async function healBoost(probe) {
     var next = list.filter(function (x) { return x.ok && x.base !== cur.base; })[0];
     if (!next) return;                             // 全挂：保持现状，用户至少还能手点
     var site = { name: next.name, base: next.base, kind: next.kind };
-    var r = await applyBoost(true, site);
-    if (r && r.error) return;
-    await syncMirrorScript(site);
+    var r = await enableMirror(site, s);
+    if (r.error) return;
     await saveSettings({ ghSiteCache: site.base });
   } catch (e) { /* 静默 */ }
 }
@@ -909,7 +930,8 @@ async function boostState() {
 async function setBoost(on) {
   var s = await getSettings();
   if (!on) {
-    await applyBoost(false, '');
+    var off = await applyBoost(false, '');
+    if (off.error) return off;
     await syncMirrorScript('');
     await saveSettings({ ghBoost: false });
     return { on: false };
@@ -923,9 +945,8 @@ async function setBoost(on) {
     : (s.ghSiteCache ? siteOfBase(s.ghSiteCache, s) : null);
   if (quick) {
     await ensureSitePerms([quick]);
-    var rq = await applyBoost(true, quick);
+    var rq = await enableMirror(quick, s);
     if (!rq.error) {
-      await syncMirrorScript(quick);
       await saveSettings({ ghBoost: true, ghSiteCache: quick.base });
       siteProbeLazy(true);                       // 后台确认它还活着，挂了自动换
       return { on: true, site: quick, quick: true };
@@ -946,9 +967,8 @@ async function setBoost(on) {
     };
   }
   await ensureSitePerms([picked.site]);
-  var r = await applyBoost(true, picked.site);
-  if (r && r.error) return r;
-  await syncMirrorScript(picked.site);
+  var r = await enableMirror(picked.site, s);
+  if (r.error) return r;
   await saveSettings({ ghBoost: true, ghSiteCache: picked.site.base });
   siteProbeLazy(true);
   return { on: true, site: picked.site, ms: picked.ms };
@@ -2841,6 +2861,10 @@ function bgDispatch(msg, sender, respond) {
   (async function () {
     try {
       switch (msg.type) {
+        case 'restore-panel':
+          if (sender.tab || !Number.isInteger(msg.tabId)) { respond(false); break; }
+          respond(await restorePanel(await EXT.tabs.get(msg.tabId), await getSettings()));
+          break;
         case 'list-releases':
           respond(await listReleases(msg.repo, msg.perPage, !!msg.force));
           break;
@@ -2905,15 +2929,18 @@ function bgDispatch(msg, sender, respond) {
             var p3 = site3 ? { site: site3 } : await pickSite(s3, true);
             if (p3.site) {
               await ensureSitePerms([p3.site]);
-              var r3 = await applyBoost(true, p3.site);
-              if (r3 && r3.error) info.error = r3.error;
-              await syncMirrorScript(p3.site);
-              await saveSettings({ ghSiteCache: p3.site.base });
-              info.site = p3.site;
+              var r3 = await enableMirror(p3.site, s3a);
+              if (r3.error) {
+                info.error = r3.error;
+              } else {
+                await saveSettings({ ghSiteCache: p3.site.base });
+                info.site = p3.site;
+              }
             } else {
               info.error = '这个镜像连不上';
             }
           }
+          if (info.error) await saveSettings({ ghSite: s3a.ghSite || '' });
           info.state = await boostState();
           respond(info);
           break;
@@ -2931,6 +2958,7 @@ function bgDispatch(msg, sender, respond) {
             respond({ ok: false, reason: 'not-github' });
             break;
           }
+          if (keepGithubDirect(t4.url)) { respond({ ok: false, reason: 'direct' }); break; }
           var target = siteUrl(site4, t4.url);
           // 刚注册的镜像 content script 需要一拍才生效，等一下再跳，否则这个标签
           // 会缺右下角面板（新开的标签不受影响）
@@ -3082,8 +3110,38 @@ function buildMenus() {
   } catch (e) {}
 }
 
+// 浏览器更新扩展不会给已经打开的标签页补跑 manifest 内容脚本。
+async function restorePanel(tab, settings) {
+  if (!tab || !tab.url || tab.discarded || !EXT.scripting) return false;
+  var files = ['src/common.js', 'src/content.js'];
+  if (!tab.url.startsWith('https://github.com/')) {
+    var mirror = settings.ghBoost && (settings.ghSiteCache || settings.ghSite);
+    if (!mirror || !tab.url.startsWith(siteBase(mirror) + '/')) return false;
+    files.push('src/mirror.js');
+  }
+  try {
+    if (await EXT.tabs.sendMessage(tab.id, {type:'panel-ready'})) return true;
+  } catch (e) { /* 升级后的旧标签页没有消息接收端 */ }
+  try {
+    await EXT.scripting.executeScript({target:{tabId:tab.id}, files:files});
+    return !!await EXT.tabs.sendMessage(tab.id, {type:'panel-ready'});
+  } catch (e) { return false; } // 页面已关闭或用户禁止了网站访问
+}
+
+async function restoreOpenTabs() {
+  var s = await getSettings();
+  var urls = ['https://github.com/*'];
+  var mirror = s.ghBoost && (s.ghSiteCache || s.ghSite);
+  if (mirror) urls.push(siteBase(mirror) + '/*');
+  var tabs = await EXT.tabs.query({url:urls});
+  await Promise.all(tabs.map(function (tab) { return restorePanel(tab, s); }));
+}
+
 try {
-  EXT.runtime.onInstalled.addListener(buildMenus);
+  EXT.runtime.onInstalled.addListener(function () {
+    buildMenus();
+    restoreOpenTabs().catch(function () {});
+  });
   EXT.runtime.onStartup.addListener(buildMenus);
 } catch (e) {}
 
@@ -3208,9 +3266,11 @@ setTimeout(function () {
       if (!site) return;
       await saveSettings({ ghSiteCache: site.base });
     }
-    // 先把规则装上（保证用户立刻能开页面），再后台复核它是否还活着
-    await applyBoost(true, site);
-    await syncMirrorScript(site);
+    var result = await enableMirror(site, s);
+    if (result.error) {
+      await setBoost(false);
+      return;
+    }
     siteProbeLazy(true);
   } catch (e) {}
 })();

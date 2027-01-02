@@ -201,7 +201,12 @@
 
   function detect() {
     var m = ghPath().match(/^\/([^/]+)\/([^/]+)\/releases(?:\/(tag|latest|download)\/?(.*))?\/?$/);
-    if (!m) return null;
+    if (!m) {
+      var home = ghPath().match(/^\/([\w.-]+)\/([\w.-]+)\/?$/);
+      var meta = home && document.querySelector('meta[name="octolytics-dimension-repository_nwo"]');
+      if (!meta || meta.content.toLowerCase() !== (home[1] + '/' + home[2]).toLowerCase()) return null;
+      return { owner: home[1], repo: home[2], tag: '' };
+    }
     if (m[3] === 'download') return null;      // 具体文件页不挂面板
     return { owner: m[1], repo: m[2], tag: m[3] === 'tag' ? decodeURIComponent(m[4] || '') : '' };
   }
@@ -957,6 +962,9 @@
       render();
       return;
     }
+    // 升级扩展时旧脚本已失效，页面中可能还留着无法点击的旧面板。
+    var old = document.getElementById('ghdl-host');
+    if (old && old.shadowRoot && old.shadowRoot.getElementById('app')) old.remove();
     state.host = document.createElement('div');
     state.host.id = 'ghdl-host';
     var sh = state.host.attachShadow({ mode: 'open' });
@@ -1025,7 +1033,13 @@
 
   try {
     EXT.runtime.onMessage.addListener(function (msg, sender, respond) {
+      if (msg && msg.type === 'panel-ready') {
+        if (!state.host || !state.host.isConnected || mountedPath !== ghPath()) mount();
+        respond(true);
+        return false;
+      }
       if (msg && msg.type === 'page-releases') {
+        if (!state.host || !state.host.isConnected || mountedPath !== ghPath()) mount();
         readPage(msg.repo).then(respond, function () { respond(null); });
         return true;
       }
@@ -1083,7 +1097,7 @@
 
   var lastPath = location.pathname;
   setInterval(function () {
-    if (location.pathname !== lastPath) {
+    if (location.pathname !== lastPath || (state.host && !state.host.isConnected)) {
       lastPath = location.pathname;
       mount();
     }

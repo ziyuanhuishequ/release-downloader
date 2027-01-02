@@ -271,6 +271,16 @@ function siteOfBase(base, settings) {
   return { name: b.replace(/^https?:\/\//, '').replace(/\/$/, ''), base: normSiteBase(b, kind), kind: kind };
 }
 
+// 导航规则、镜像链接和手动切换当前标签共用同一组直连路径。
+var DIRECT_GITHUB_PATHS = ['login','logout','signup','join','session','sessions','settings','account','upload','new','password_reset'];
+function keepGithubDirect(url) {
+  try {
+    var u = new URL(url);
+    return DIRECT_GITHUB_PATHS.indexOf(u.pathname.split('/')[1].toLowerCase()) >= 0 ||
+      /\/releases\/download(?:\/|$)/i.test(u.pathname) || u.searchParams.get('ghdl_original') === '1';
+  } catch (e) { return true; }
+}
+
 /* github.com URL -> 镜像 URL */
 function siteUrl(site, ghUrl) {
   if (!site || !site.base) return ghUrl;

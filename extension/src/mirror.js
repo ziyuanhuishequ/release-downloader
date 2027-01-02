@@ -202,7 +202,7 @@
     }
     if (!gh) return null;
     // 登录/账号类页面镜像没有登录态，一律留在真 GitHub（DNR 的 allow 规则会放行）
-    if (/^https:\/\/github\.com\/(login|logout|signup|join|session|settings|account|upload|new)(\/|\?|$)/.test(gh)) {
+    if (keepGithubDirect(gh)) {
       return gh;
     }
     return PREFIX_MODE ? (ORIGIN + '/' + gh) : gh.replace(/^https:\/\/github\.com/, '');

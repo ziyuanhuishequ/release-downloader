@@ -90,14 +90,17 @@ ok('sites 去重且归一', norm.length === 2 && norm[0].kind === 'prefix' && no
 console.log('\n[2] 重定向规则');
 const rulesP = ctx.boostRules(pathSite);
 const rulesX = ctx.boostRules(prefixSite);
-ok('path 型 substitution 用 /\\1', rulesP[1].action.redirect.regexSubstitution === 'https://gh-proxy.at9.net/\\1',
-  rulesP[1].action.redirect.regexSubstitution);
-ok('prefix 型 substitution 带完整地址', rulesX[1].action.redirect.regexSubstitution === 'https://cors.isteed.cc/https://github.com/\\1',
-  rulesX[1].action.redirect.regexSubstitution);
-ok('登录页 allow 优先级高于 redirect', rulesP[0].priority > rulesP[1].priority);
-ok('只拦 main_frame（下载不受影响）', rulesP[1].condition.resourceTypes.join() === 'main_frame');
-const reLen = rulesP[0].condition.regexFilter.length + rulesP[1].condition.regexFilter.length;
-ok('正则总长在 Chrome 2KB 限制内（' + reLen + ' 字节）', reLen < 400);
+const redirectP = rulesP.find(r => r.action.type === 'redirect');
+const redirectX = rulesX.find(r => r.action.type === 'redirect');
+const allows = rulesP.filter(r => r.action.type === 'allow');
+ok('path 型 substitution 用 /\\1', redirectP.action.redirect.regexSubstitution === 'https://gh-proxy.at9.net/\\1',
+  redirectP.action.redirect.regexSubstitution);
+ok('prefix 型 substitution 带完整地址', redirectX.action.redirect.regexSubstitution === 'https://cors.isteed.cc/https://github.com/\\1',
+  redirectX.action.redirect.regexSubstitution);
+ok('登录页 allow 优先级高于 redirect', allows.some(r => r.condition.urlFilter === '||github.com/login^' && r.priority > redirectP.priority));
+ok('只拦 main_frame（下载不受影响）', redirectP.condition.resourceTypes.join() === 'main_frame');
+ok('所有直连规则使用 URL 过滤器', allows.length > 0 && allows.every(r => r.condition.urlFilter && !r.condition.regexFilter));
+ok('关闭时完整移除所有规则', new Set(ctx.BOOST_RULE_IDS).size === rulesP.length && rulesP.every(r => ctx.BOOST_RULE_IDS.includes(r.id)));
 
 /* ---------- 3. ghFetch 多通道 ---------- */
 console.log('\n[3] API 多通道兜底');
@@ -241,8 +244,8 @@ store.takeoverUntil = 0;
 onCreatedFn({id:101,url:mirrorAsset,byExtensionId:'another-manager'});
 await new Promise(resolve => setTimeout(resolve, 60));
 ok('其他扩展发起的任务不被取消', !canceledIds.includes(101));
-ok('整站镜像开启时也能打开原链', new RegExp(rulesP[0].condition.regexFilter)
-  .test('https://github.com/a/b/releases/download/v1/app.zip'));
+ok('手动切换也保留直连地址', ['a/b/releases/download/v1/app.zip','login','settings/profile','a/b?ghdl_original=1']
+  .every(p => ctx.keepGithubDirect('https://github.com/' + p)));
 ok('前缀镜像还原原链',ctx.originalAsset(ourUrl)==='https://github.com/a/b/releases/download/v1.0.0/z.zip');
 
 const calls = [];
