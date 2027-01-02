@@ -6442,7 +6442,8 @@ mod resume_tests {
         assert_eq!((&row.digest, &row.tag, &row.intro), (&meta.digest, &meta.tag, &meta.intro));
         let dest = dir.join("app.zip");
         let part = dir.join("app.zip.part");
-        let info = dir.join("app.zip.项目说明.txt");
+        let project = dir.parent().unwrap();
+        let info = project.join("gityuanbao-liuxiaoyan-action-项目说明.txt");
         let run = |row: &Row| {
             let prog = Arc::new(Mutex::new(Vec::new()));
             run_one(row, root.to_str().unwrap(), vec![], Arc::new(AtomicBool::new(false)), prog.clone());
@@ -6461,23 +6462,54 @@ mod resume_tests {
         assert_eq!(status, "完成");
         assert!(note.contains("通过"));
         assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
-        let text = std::fs::read_to_string(info).unwrap();
-        assert!(text.contains("项目简介") && text.contains("v58.1") && text.contains("SHA-256 通过"));
-        let ext = if cfg!(windows) {
-            "url"
-        } else if cfg!(target_os = "macos") {
-            "webloc"
-        } else {
-            "html"
-        };
-        let link = dir.join(format!("gityuanbao-liuxiaoyan-action-仓库.{ext}"));
-        let shortcut = std::fs::read_to_string(link).unwrap();
+        let text = std::fs::read_to_string(&info).unwrap();
+        assert!(text.contains("项目简介") && !text.contains("app.zip"));
+        let link = project.join("gityuanbao-liuxiaoyan-action-仓库.html");
+        let shortcut = std::fs::read_to_string(&link).unwrap();
         let home = "https://github.com/gityuanbao/liuxiaoyan-action";
-        match ext {
-            "url" => assert_eq!(shortcut, format!("[InternetShortcut]\r\nURL={home}\r\n")),
-            "webloc" => assert!(shortcut.contains(&format!("<string>{home}</string>"))),
-            _ => assert!(shortcut.contains(&format!("0;url={home}"))),
+        assert!(shortcut.contains(&format!("0;url={home}")));
+        assert!(text.contains(&format!("{home}/releases")));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // 同一目录再下另一版本，保留用户改过的说明，只补回缺失的 HTML。
+        std::fs::write(&info, "自定义说明").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        row.tag = "v59".into();
+        row.folder = "Linux".into();
+        let linux = project.join("Linux");
+        std::fs::create_dir_all(&linux).unwrap();
+        std::fs::write(linux.join("app.zip.part"), b"abc").unwrap();
+        assert_eq!(run(&row).0, "完成");
+        assert_eq!(std::fs::read_to_string(info).unwrap(), "自定义说明");
+        assert_eq!(std::fs::read_to_string(link).unwrap(), shortcut);
+        assert_eq!(std::fs::read_dir(project).unwrap().count(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_project_documents() {
+        let root = tmpdir("project-docs");
+        let project = root.join("liuxiaoyan-action");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let mut row = row_of("https://github.com/gityuanbao/liuxiaoyan-action/releases/download/v1/a.zip", 3, &format!("{i}.zip"));
+                if i % 2 == 1 { row.folder = "macOS".into(); }
+                let dir = project.join(&row.folder);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(format!("{i}.zip.part")), b"abc").unwrap();
+                let root = &root;
+                scope.spawn(move || {
+                    let prog = Arc::new(Mutex::new(Vec::new()));
+                    run_one(&row, root.to_str().unwrap(), vec![], Arc::new(AtomicBool::new(false)), prog.clone());
+                    assert_eq!(prog.lock().unwrap()[0].status, "完成");
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(), 4);
+        for dir in ["Windows", "macOS"] {
+            assert_eq!(std::fs::read_dir(project.join(dir)).unwrap().count(), 4);
         }
+        assert!(project.join("gityuanbao-liuxiaoyan-action-项目说明.txt").is_file());
+        assert!(project.join("gityuanbao-liuxiaoyan-action-仓库.html").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 

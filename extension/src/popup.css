@@ -214,6 +214,17 @@ body {
 
 .msg { padding: 18px 16px; text-align: center; font-size: 12.5px; color: var(--text2); line-height: 1.8; }
 .msg b { color: var(--red); display: block; margin-bottom: 4px; }
+.release-action {
+  display: flex; align-items: center; justify-content: center; gap: 9px;
+  width: max-content; white-space: nowrap; margin: 14px auto 16px; padding: 9px 18px;
+  border: 2px solid var(--ink); background: var(--sun); color: var(--ink);
+  font: inherit; font-weight: 800; line-height: 18px; cursor: pointer;
+  box-shadow: 3px 3px 0 var(--ink);
+}
+.release-action svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.release-action:hover { background: #ffdb81; }
+.release-action:focus-visible { outline: 2px solid var(--ink); outline-offset: 5px; }
+.release-action:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--ink); }
 .msg .tiny2 { font-size: 11px; color: #8A8577; }
 
 /* 「这条数据是经镜像拿的」提示：只在国内直连不通时出现，一句话解释清楚 */

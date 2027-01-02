@@ -369,6 +369,27 @@ try {
   });
 } catch (e) {}
 
+// 常规更新只读官网的静态版本文件，不消耗 REST API 额度。
+async function publishedExtension(cur, force) {
+  var urls = [EXT_DL_SITE.split('#')[0] + 'extension-version.json',
+    'https://raw.githubusercontent.com/' + extRepoPath() + '/gh-pages/extension-version.json'];
+  for (var url of urls) {
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, 3500);
+    try {
+      var response = await fetch(url, {cache:'no-store', credentials:'omit', signal:ctrl.signal});
+      if (!response.ok) continue;
+      var ver = (await response.json()).version;
+      if (typeof ver !== 'string' || !/^\d+\.\d+\.\d+$/.test(ver)) continue;
+      return {ver:ver, tag:'ext-v' + ver, url:EXT_DL_SITE, hasUpdate:cmpVer(ver,cur)>0};
+    } catch (e) {} finally { clearTimeout(timer); }
+  }
+  // 仅手动检测时，静态源都不可用才回退到 Release 接口。
+  if (!force) throw new Error('暂时无法读取官网版本信息');
+  var list = await ghFetch('/repos/' + extRepoPath() + '/releases?per_page=30', await getSettings());
+  return pickExtRelease(list, cur);
+}
+
 async function loadUpdate(force) {
   var cur = extVersion();
   if (!force && extUpdate && Date.now() - (extUpdate.ts || 0) < (extUpdate.error ? 900000 : EXT_UPD_TTL)) return extUpdate;
@@ -384,12 +405,7 @@ async function loadUpdate(force) {
   }
   var out = { cur: cur, hasUpdate: false, ts: Date.now(), site: EXT_DL_SITE };
   try {
-    var settings = await getSettings();
-    var page = await releasePage(extRepoPath(), settings, force, false);
-    var list = page.releases.map(function (r) {
-      return {tag_name:r.tag, prerelease:r.prerelease, assets:r.assets, html_url:r.html, body:r.body};
-    });
-    var best = pickExtRelease(list, cur);
+    var best = await publishedExtension(cur, force);
     if (best) {
       out.tag = best.tag;
       out.ver = best.ver;
@@ -2389,7 +2405,7 @@ function assetInfo(task) {
 async function prepareAsset(task, settings) {
   var p = assetInfo(task);
   if (!p || task.metadataReady) return;
-  if (settings.verify !== false && (!task.digest || !task.size)) {
+  if (settings.verify !== false && !task.digest) {
     var rel = await officialMetadata('/repos/' + p.slug + '/releases/tags/' + encodeURIComponent(p.tag), settings);
     var asset = rel && (rel.assets || []).find(function (a) { return a.name === p.asset; });
     if (asset) {
@@ -2402,35 +2418,86 @@ async function prepareAsset(task, settings) {
   task.metadataReady = true;
 }
 
-var savedLinks = new Map();
-async function saveProjectInfo(task) {
+// 平台目录、版本和附件名不参与去重。记录下载编号，后台被回收后也能复用。
+var projectWrites = new Map();
+function projectFilePresent(id) {
+  if (id == null) return Promise.resolve(false);
+  return new Promise(function (resolve) {
+    callExt(EXT.downloads.search, EXT.downloads, [{id:id}], function (err, list) {
+      var item = !err && list && list[0];
+      // 清空下载历史不代表用户删除了文件。只在明确失败或删除时补齐。
+      resolve(!item || item.state === 'in_progress' || (item.state === 'complete' && item.exists !== false));
+    });
+  });
+}
+
+// 升级前可能已在项目根目录保存过同名链接，按实际下载目录匹配，避免产生 (1)。
+function findProjectFile(filename) {
+  return new Promise(function (resolve) {
+    callExt(EXT.downloads.search, EXT.downloads, [{filename:filename, state:'complete'}], function (err, list) {
+      var match = !err && (list || []).find(function (d) {
+        return d.exists !== false && d.filename === filename && /^data:text\//i.test(d.url);
+      });
+      resolve(match ? match.id : null);
+    });
+  });
+}
+
+async function saveProjectInfo(task, actualFile) {
   var p = assetInfo(task);
   if (!p) return;
   var settings = await getSettings();
   if (settings.projectInfo === false) return;
-  var dir = task.path.slice(0, task.path.lastIndexOf('/') + 1);
-  var home = 'https://github.com/' + p.slug;
-  var link = dir + p.owner + '-' + p.repo + '-仓库.html';
-  function save(filename, type, data) {
-    var url = 'data:text/' + type + ';charset=utf-8,' + encodeURIComponent(data);
-    markOurDownload(url, filename, 'uniquify');
-    return extDownload({ filename: filename, url: url, conflictAction: 'uniquify', saveAs: false });
+  var dir = task.path.includes('/') ? sanitizeSeg(p.repo) + '/' : '';
+  var key = 'projectDocs:' + (dir ? 'folder:' : 'flat:') + p.slug.toLowerCase();
+  // 不把绝对路径写进本地设置，切换默认下载目录时仍能分别保存。
+  var sep = actualFile && actualFile.includes('\\') ? '\\' : '/';
+  var parent = actualFile && actualFile.split(sep).slice(0, -task.path.split('/').length).join(sep);
+  if (parent) {
+    var hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(parent));
+    key += ':' + Array.from(new Uint8Array(hash, 0, 12)).join('.');
   }
-  // 浏览器可移植快捷方式。目标只取已验证的 GitHub 仓库名，禁止作者文本进入 HTML。
-  if (!savedLinks.has(link)) {
-    var target = home + (settings.ghBoost ? '?ghdl_original=1' : '');
-    var shortcut = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">' +
-      '<meta http-equiv="refresh" content="0;url=' + target + '"><title>' + p.slug +
-      '</title><a href="' + target + '">打开 ' + p.slug + '</a>';
-    savedLinks.set(link, save(link, 'html', shortcut).catch(function (e) { savedLinks.delete(link); throw e; }));
-  }
-  await savedLinks.get(link);
-  var repo = await officialMetadata('/repos/' + p.slug, settings);
-  var intro = (repo && repo.description) || task.intro || '未获取到简介，请打开仓库查看 README。';
-  var text = [p.slug, intro, '', '仓库：' + home, '版本：' + p.tag, '原文件：' + p.asset,
-    '原链：' + originalAsset(task.url), '大小：' + task.received + ' 字节',
-    '校验：' + task.check, '发布摘要：' + (task.digest || '无')].join('\r\n');
-  await save(task.path + '.项目说明.txt', 'plain', '\uFEFF' + text);
+  if (projectWrites.has(key)) return projectWrites.get(key);
+  var work = (async function () {
+    var files = (await EXT.storage.local.get(key))[key] || {};
+    var home = 'https://github.com/' + p.slug;
+    var stem = dir + p.owner + '-' + p.repo + '-';
+    async function present(kind, suffix) {
+      if (await projectFilePresent(files[kind])) return true;
+      if (!parent) return false;
+      var id = await findProjectFile(parent + sep + (stem + suffix).split('/').join(sep));
+      if (id == null) return false;
+      files[kind] = id;
+      await EXT.storage.local.set({[key]:files});
+      return true;
+    }
+    async function save(kind, filename, type, data) {
+      var url = 'data:text/' + type + ';charset=utf-8,' + encodeURIComponent(data);
+      // 不覆盖下载目录中用户自己的同名文件。
+      markOurDownload(url, filename, 'uniquify');
+      files[kind] = await extDownload({filename:filename, url:url, conflictAction:'uniquify', saveAs:false});
+      await EXT.storage.local.set({[key]:files});
+    }
+    if (!await present('html', '仓库.html')) {
+      var target = home + (settings.ghBoost ? '?ghdl_original=1' : '');
+      var shortcut = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">' +
+        '<meta http-equiv="refresh" content="0;url=' + target + '"><title>' + p.slug +
+        '</title><a href="' + target + '">打开 ' + p.slug + '</a>';
+      await save('html', stem + '仓库.html', 'html', shortcut);
+    }
+    if (!await present('txt', '项目说明.txt')) {
+      var intro = task.intro;
+      if (!task.fromPage) {
+        var repo = await officialMetadata('/repos/' + p.slug, settings);
+        intro = (repo && repo.description) || intro;
+      }
+      var text = [p.slug, intro || '请打开仓库查看 README。', '', '仓库：' + home,
+        '发布页：' + home + '/releases', ''].join('\r\n');
+      await save('txt', stem + '项目说明.txt', 'plain', '\uFEFF' + text);
+    }
+  })().finally(function () { projectWrites.delete(key); });
+  projectWrites.set(key, work);
+  return work;
 }
 
 async function enqueue(items) {
@@ -2460,6 +2527,7 @@ async function enqueue(items) {
       }, settings),
       digest: normalizedDigest(it.digest),
       intro: it.intro || "",
+      fromPage: !!it.fromPage,
       size: it.size || 0,
       received: 0,
       total: it.size || 0,
@@ -2692,7 +2760,7 @@ function handleChange(delta) {
       task.status = 'done';
       task.received = actual || task.total || task.size;
       if (!task.measuredLanes) noteRoute(task.routePrefix, true, task.bestSpeed || 0);
-      saveProjectInfo(task).catch(function () {
+      saveProjectInfo(task, file && file.filename).catch(function () {
         task.error = '附档保存失败';
         persist();
       });

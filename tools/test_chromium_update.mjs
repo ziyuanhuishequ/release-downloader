@@ -18,8 +18,10 @@ try {
     globalThis.notices = [];
     globalThis.opened = [];
     globalThis.nextVersion = '1.10.0';
-    globalThis.ghFetch = async () => [{tag_name:'v'+nextVersion,
-      assets:[{name:'GitHub-Release-Downloader-Ext-v'+nextVersion+'-chrome.zip'}]}];
+    globalThis.fetch = async url => {
+      if (!url.endsWith('/extension-version.json')) throw new Error('unexpected network request');
+      return Response.json({version:nextVersion});
+    };
     chrome.notifications.create = (id, opts, cb) => { notices.push({id, opts}); cb(id); };
     chrome.tabs.create = ({url}) => { opened.push(url); };
     await Promise.all([checkExtUpdate(true), checkExtUpdate(true)]);

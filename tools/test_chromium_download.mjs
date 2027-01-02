@@ -103,7 +103,7 @@ try {
   assert.equal(items.length,3);
   const dir = path.join(downloads,'demo');
   assert.deepEqual(fs.readFileSync(path.join(dir,'test.zip')),payload);
-  assert.match(fs.readFileSync(path.join(dir,'test.zip.项目说明.txt'),'utf8'),/测试项目/);
+  assert.match(fs.readFileSync(path.join(dir,'example-demo-项目说明.txt'),'utf8'),/测试项目/);
   const shortcut = await ctx.newPage();
   await shortcut.route('https://github.com/example/demo*', r => r.fulfill({body:'GitHub repository',contentType:'text/html'}));
   await shortcut.goto(pathToFileURL(path.join(dir,'example-demo-仓库.html')).href);
@@ -122,6 +122,8 @@ try {
   assert.equal(fs.existsSync(path.join(dir,'bad.zip')),false);
   assert.equal((await waitTask(2)).check,'SHA-256 通过');
   assert.deepEqual(fs.readFileSync(path.join(dir,'good.zip')),payload);
+  await page.waitForTimeout(300);
+  assert.equal((await sw.evaluate(()=>chrome.downloads.search({}))).length,4,'同一项目只生成一次说明和链接');
   async function simulate(index, name, paths) {
     hits.length = 0;
     const started = Date.now();

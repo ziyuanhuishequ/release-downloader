@@ -27,16 +27,16 @@
 
 ## 下载
 
-**[下载最新版](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)** · 浏览器扩展 v1.9.1 · 桌面版 v1.9.0
+**[下载最新版](https://github.com/ziyuanhuishequ/release-downloader/releases/latest)** · 浏览器扩展 v1.9.2 · 桌面版 v1.9.2
 
-扩展扫描后切换版本无需再次请求列表。遇到限流，可到「设置 → GitHub Token → 查询直连额度」查看剩余额度和重置时间。[查看扩展更新说明](_release_notes_191.md)
+在 GitHub 发布页点扩展图标，直接选择网页上的附件，无需先扫描。仓库首页有发布链接时，扩展也会尝试读取对应版本。自动检查扩展更新不占 GitHub REST API 额度。[查看 v1.9.2 更新说明](_release_notes_192.md)
 
 | 用途 | 文件 |
 | --- | --- |
-| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.9.0.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-Desktop-v1.9.0.exe) |
-| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.9.0-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.0/GitHub-Release-Downloader-macOS-v1.9.0-universal.zip) |
-| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.9.1/GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip) |
-| Firefox | [`GitHub-Release-Downloader-Ext-v1.9.1-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/ext-v1.9.1/GitHub-Release-Downloader-Ext-v1.9.1-firefox.zip) |
+| Windows（推荐，免安装） | [`GitHub-Release-Downloader-Desktop-v1.9.2.exe`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.2/GitHub-Release-Downloader-Desktop-v1.9.2.exe) |
+| macOS（Intel + Apple 芯片通用） | [`GitHub-Release-Downloader-macOS-v1.9.2-universal.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.2/GitHub-Release-Downloader-macOS-v1.9.2-universal.zip) |
+| Chrome / Edge / Brave / 360 / QQ | [`GitHub-Release-Downloader-Ext-v1.9.2-chrome.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.2/GitHub-Release-Downloader-Ext-v1.9.2-chrome.zip) |
+| Firefox | [`GitHub-Release-Downloader-Ext-v1.9.2-firefox.zip`](https://github.com/ziyuanhuishequ/release-downloader/releases/download/v1.9.2/GitHub-Release-Downloader-Ext-v1.9.2-firefox.zip) |
 
 同一个 Release 提供桌面端、扩展、源码和 SHA-256 校验文件。各端按需更新，版本号可能不同。
 
@@ -48,7 +48,7 @@
 
 - **晚高峰下载慢**时，先暂停其他大任务并重新测速。如果要用 IDM、NDM 或浏览器下载，点扩展图标，选择「暂停接管 15 分钟」，再点原网页文件名或把「复制」得到的原链粘贴到下载器。可提前恢复。已有任务不会转移，请按需暂停它，避免重复下载。
 - **校验文件**。两端默认核对 Release 资源的 SHA-256。有摘要且不匹配时不交付新文件。未取得摘要时会标明未校验。桌面端可在地址框右侧切换，扩展可在设置中切换。浏览器大文件校验需要临时磁盘空间。
-- **查看来源**。双击下载目录中的仓库快捷方式直接打开 GitHub 原仓库。文件旁还有项目说明，含简介、版本、原文件名和校验结果。分享文件夹前请留意其中的私有仓库信息。扩展设置可以关闭附档。
+- **查看来源**。同一项目的多个版本和平台共用一份 TXT 项目说明和一份 HTML 仓库链接，保存在项目根目录。各附件的校验结果在下载任务中查看。扩展设置可以关闭附档。分享文件夹前请检查是否包含私有项目信息。
 - **右键粘贴**。仓库地址支持多行和替换选区，保存目录支持带引号的 Windows 路径。
 - **Token 安全**。API 授权头仅发送给官方 `api.github.com`。旧版用户如曾填写 Token，建议到 GitHub 撤销旧令牌，按需重新生成最小权限令牌。第三方镜像仍可能看到仓库路径和文件名。
 
@@ -129,7 +129,7 @@ python tools/update_ext.py --firefox       # 装的是 Firefox 版
 
 ## 使用
 
-1. 按上面的[下载表](#下载)拿 `GitHub-Release-Downloader-Desktop-v1.9.0.exe`，双击运行，无需安装
+1. 按上面的[下载表](#下载)拿 `GitHub-Release-Downloader-Desktop-v1.9.2.exe`，双击运行，无需安装
 2. 在仓库框里填入 `owner/repo`，多个用换行分隔
 3. 点「扫描 Release」，列表出来后勾选需要的文件
 4. 选好保存目录，点「开始下载」
@@ -162,7 +162,7 @@ Pre-release 过滤、Token 获取方式等细节，界面上把鼠标停在对�
 | --- | --- |
 | ![扩展弹窗](extension/screenshots/popup.png) | ![注入面板](extension/screenshots/content.png) |
 
-安装：下载 `GitHub-Release-Downloader-Ext-v1.9.1-chrome.zip` → 解压到固定目录 →
+安装：下载 `GitHub-Release-Downloader-Ext-v1.9.2-chrome.zip` → 解压到固定目录 →
 打开 `chrome://extensions` → 开启「开发者模式」→「加载已解压的扩展程序」→ 选该目录。
 
 扩展 v1.3.0 起支持多线程分片（同一条最快线路上并发）、实时速度与剩余时间、

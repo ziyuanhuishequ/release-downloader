@@ -20,7 +20,7 @@
 
 - 默认使用 Release 资源的 SHA-256。分片下载会核对每段的起止位置和总长度。单连接有摘要时也会在保存前校验，可能需要临时磁盘空间。
 - 没有摘要或关闭校验时，文件不会标为哈希通过。校验失败请换线路重试。哈希只能确认文件与取得的摘要一致，无法证明发布者或镜像可信。
-- 双击下载目录中的「仓库.html」自动前往 GitHub 原仓库。项目说明另存为文本。可在设置中关闭附档。浏览器开启「每次下载前询问」时可能单独询问保存路径。
+- 同一个项目的附件共用项目根目录中的一份 TXT 简介和一份 HTML 仓库链接。关闭归档时，两个文件都保存在默认下载目录，文件名包含作者和仓库名。可在设置中关闭附档。浏览器开启「每次下载前询问」时可能单独询问保存路径。
 - Token 只发送至 GitHub 官方 API，使用过旧版 Token 的用户建议更换令牌。
 
 支持 Chrome / Edge / Brave / Arc / 360 / QQ 等 Chromium 内核浏览器（Manifest V3），
@@ -35,7 +35,7 @@
 ### Chrome / Edge / Brave / 360 / QQ
 
 1. 从 [Releases](https://github.com/ziyuanhuishequ/release-downloader/releases) 下载最新的
-   `GitHub-Release-Downloader-Ext-vX.Y.Z-chrome.zip`（最新版是 v1.9.1，桌面端和扩展都在同一个
+   `GitHub-Release-Downloader-Ext-vX.Y.Z-chrome.zip`（最新版是 v1.9.2，桌面端和扩展都在同一个
    Release 里，页面上「Latest」点进去就能看到）
 2. 解压到一个**固定位置**（别放临时目录，目录删了扩展就失效）
 3. 打开 `chrome://extensions`（Edge 是 `edge://extensions`），右上角打开「开发者模式」
@@ -46,13 +46,17 @@
 
 ### Firefox
 
-1. 下载 `GitHub-Release-Downloader-Ext-vX.Y.Z-firefox.zip`（最新版 v1.9.1）并解压
+1. 下载 `GitHub-Release-Downloader-Ext-vX.Y.Z-firefox.zip`（最新版 v1.9.2）并解压
 2. 地址栏打开 `about:debugging#/runtime/this-firefox`
 3. 点「临时载入附加组件」，选中解压目录里的 `manifest.json`
 
 Firefox 的临时载入在重启后失效。要长期使用，建议用 Chrome / Edge，或自行签名后安装。
 
 ## 用法
+
+在 GitHub Release 页面打开扩展，弹窗直接读取网页中的附件、版本和摘要。仓库首页有版本链接时，扩展会尝试读取该版本的网页附件列表。显示「已从网页读取附件」后可直接勾选。若网页只加载了部分版本，可点 ↻ 从 API 刷新完整的近期列表。
+
+自动检查扩展更新读取官网版本文件，不消耗 REST API 额度。手动扫描、页面面板未找到附件、下载时需要补查摘要，或手动检查更新且官网版本文件不可用时，仍可能访问 GitHub API。
 
 **方式一：在 Release 页面直接下**
 
@@ -188,7 +192,7 @@ python build.py
 
 产物在仓库根目录：`GitHub-Release-Downloader-Ext-v<版本>-chrome.zip` 与 `-firefox.zip`，
 以及解压好的 `浏览器扩展/` 目录（可直接「加载已解压的扩展程序」）。
-`build.py` 会按 `manifest.json` 的 `version` 命名，改版本号只改这一处。
+`build.py` 会按 `manifest.json` 的 `version` 命名，发布扩展时请同步更新 common.js 的版本号，并将官网 gh-pages 分支下的 extension-version.json 更新为已发布的扩展版本。
 
 ## 与桌面版的差别
 

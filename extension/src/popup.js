@@ -344,9 +344,10 @@
       html += bgDown
         ? '<div id="assetWrap"><div class="msg"><b>' + esc(st.error) + '</b>' +
           '<br><span class="tiny2">这不是仓库名的问题：扩展的后台脚本没跑起来，所以读不了 Release 列表。</span></div></div>'
-        : '<div id="assetWrap"><div class="msg"><b>' + esc(st.error) + '</b>' +
-          (st.releaseUrl ? '<button class="mini" id="openReleases">打开 Release 页面</button>' +
-            '<br>展开目标版本的 Assets，点文件名或右下角下载面板。<br>' : '') +
+        : '<div id="assetWrap"><div class="msg"><b>' + esc(st.error).replace('，请在本地时间', '<br>请在本地时间') + '</b>' +
+          (st.releaseUrl ? '<button class="release-action" id="openReleases">打开 Release 页面' +
+            '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9 2h5v5M14 2L7 9M6 3H2v11h11v-4"/></svg></button>' +
+            '<div>展开 Assets，点击文件名即可下载。</div>' : '') +
           '<span class="tiny2">在「设置 → GitHub Token」可查询直连额度。</span></div></div>';
       bodyEl.innerHTML = html;
       renderTasks();
@@ -441,7 +442,16 @@
 
   /* ---------- 数据 ---------- */
 
-  async function scan(force) {
+  function fromTab(repo) {
+    if (st.tabId == null || st.pageRepo.toLowerCase() !== repo.toLowerCase()) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      callExt(EXT.tabs.sendMessage, EXT.tabs, [st.tabId, {type:'page-releases', repo:repo}], function (err, data) {
+        resolve(!err && data && data.repo === repo && data.releases && data.releases.length ? data : null);
+      });
+    });
+  }
+
+  async function scan(force, pageOnly) {
     if (st.busy) return;
     var repo = $('repo').value.trim();
     if (!repo) return;
@@ -452,10 +462,14 @@
     st.via = '';
     st.notice = '';
     st.releaseUrl = '';
-    var res = await bgSend('list-releases', { repo:repo, force:force === true });
+    var slug = repo.replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+    var res = force === true ? null : await fromTab(slug);
+    if (!res && !pageOnly) res = await bgSend('list-releases', {repo:repo, force:force === true});
     st.busy = false;
     $('btnScan').disabled = false;
     $('btnScan').textContent = '扫描';
+    if (!res || $('repo').value.trim() !== repo) return;
+    st.pageIntro = res.intro || '';
     if (res.error) {
       st.error = res.error;
       st.releaseUrl = res.releaseUrl || '';
@@ -484,10 +498,10 @@
     $('rel').innerHTML = st.releases.map(function (r, i) {
       return '<option value="' + i + '">' + esc(r.tag) + (r.prerelease ? '（预发布）' : '') + '</option>';
     }).join('');
-    await pickRelease(0);
+    await pickRelease(0, pageOnly);
   }
 
-  async function pickRelease(idx) {
+  async function pickRelease(idx, pageOnly) {
     var r = st.releases[idx];
     if (!r) return;
     $('rel').value = String(idx);
@@ -509,7 +523,7 @@
     });
     renderBody();
     renderFooter();
-    if (st.settings && st.settings.autoProbe && st.assets.length) doProbe();
+    if (!pageOnly && st.settings && st.settings.autoProbe && st.assets.length) doProbe();
   }
 
   /* 查这一版哪些文件下过了；历史只查当前列表，几百条也不会拖慢弹窗 */
@@ -548,7 +562,8 @@
       return {
         url: a.url,
         asset: a.name,
-        size: a.size, digest: a.digest, intro: (st.release.body || "").slice(0, 600),
+        size: a.approximate ? 0 : a.size, digest: a.digest, fromPage: !!a.approximate,
+        intro: st.pageIntro || (st.release.body || '').slice(0, 600),
         owner: owner,
         repo: repoName,
         tag: st.release.tag,
@@ -838,7 +853,12 @@
       if (ghUrl && /^https:\/\/github\.com\//.test(ghUrl)) {
         var m = ghUrl.match(/github\.com\/([^/]+)\/([^/?#]+)/);
         if (m && m[1] !== 'orgs' && m[1] !== 'settings' && m[1] !== 'marketplace') {
-          $('repo').value = m[1] + '/' + m[2];
+          st.tabId = tabs[0].id;
+          st.pageRepo = m[1] + '/' + m[2];
+          if (!$('repo').value) {
+            $('repo').value = st.pageRepo;
+            scan(false, true); // 打开弹窗只读标签页，不自动请求 API 或测速。
+          }
         }
       }
     } catch (e) { /* 没有 tabs 权限也没关系 */ }

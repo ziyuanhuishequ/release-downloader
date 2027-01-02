@@ -32,6 +32,7 @@ INCLUDE_FILES = [
     "README.md",
     "_release_notes_190.md",
     "_release_notes_191.md",
+    "_release_notes_192.md",
     "使用说明.txt",
     "LICENSE",
     ".gitignore",

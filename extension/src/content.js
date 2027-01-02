@@ -224,28 +224,84 @@
     return m && m.length ? m[m.length - 1].trim() : '';
   }
 
-  /* 兜底：直接从页面里扒下载链接（API 不通、私有仓库、限流时用） */
-  function assetsFromDom() {
+  // 只接收当前仓库的附件，按版本分组。网页显示的大小经过舍入，不能作为校验长度。
+  function pageAssets(root, repo, tag) {
+    var groups = new Map();
     var seen = new Set();
-    var tag = state.tag;
-    var out = [];
-    document.querySelectorAll('a[href*="/releases/download/"]').forEach(function (a) {
-      var href = a.getAttribute('href') || '';
-      var abs = href.indexOf('http') === 0 ? href : location.origin + href;
-      // 镜像页上链接是镜像域名，统一下载地址回 github.com，否则线路前缀会拼错
-      abs = ghCanonical(abs);
+    root.querySelectorAll('a[href*="/releases/download/"]').forEach(function (a) {
+      if (a.closest('.markdown-body')) return;
+      var abs;
+      try {
+        var src = new URL(a.getAttribute('href'), location.href);
+        if (src.origin !== location.origin && src.origin !== 'https://github.com') return;
+        abs = ghCanonical(src.href);
+      } catch (e) { return; }
       var p = parseAssetUrl(abs);
       if (!p || !/^https:\/\/github\.com\//i.test(abs) ||
-          (p.owner + '/' + p.repo).toLowerCase() !== state.repo.toLowerCase()) return;
-      // /releases 可能同时展开多个版本，不能把别的版本或仓库的附件混进同一批。
-      if (!tag) tag = p.tag;
-      if (p.tag !== tag || seen.has(p.asset)) return;
-      seen.add(p.asset);
-      var box = a.closest('div.Box-row') || a.closest('li') || a.parentElement;
+          (p.owner + '/' + p.repo).toLowerCase() !== repo.toLowerCase() ||
+          (tag && p.tag !== tag) || seen.has(p.tag + '/' + p.asset)) return;
+      seen.add(p.tag + '/' + p.asset);
+      var box = a.closest('div.Box-row,li,tr') || a.parentElement;
       var hash = ((box && box.textContent) || '').match(/sha256:[a-f0-9]{64}\b/i);
-      out.push({ name: p.asset, approximate: true, digest: hash && hash[0], size: parseSizeText(sizeTextOf(box)), url: abs, type: '', downloads: 0 });
+      if (!groups.has(p.tag)) groups.set(p.tag, {tag:p.tag, assets:[]});
+      groups.get(p.tag).assets.push({name:p.asset, approximate:true, digest:hash && hash[0],
+        size:parseSizeText(sizeTextOf(box)), url:abs, type:'', downloads:0});
     });
-    return out;
+    return Array.from(groups.values());
+  }
+
+  function pageIntro() {
+    var meta = document.querySelector('meta[property="og:description"]');
+    return meta ? meta.content.trim().slice(0, 600) : '';
+  }
+
+  // GitHub 延迟加载 Assets 时，读取页面本身使用的 HTML 片段，不扫描 REST API。
+  var fragmentCache = null;
+  async function readPage(repo) {
+    var path = ghPath();
+    var m = path.match(/^\/([\w.-]+\/[\w.-]+)(?:\/releases(?:\/(?:latest|tag\/.+))?)?\/?$/);
+    if (!m || m[1].toLowerCase() !== repo.toLowerCase()) return null;
+    var d = detect();
+    var tag = d && d.tag;
+    var releases = pageAssets(document, repo, tag);
+    if (!releases.length && location.origin === 'https://github.com') {
+      var prefix = '/' + repo + '/releases/';
+      var el = document.querySelector('include-fragment[src*="/releases/expanded_assets/"]');
+      var href = el && el.getAttribute('src');
+      if (!tag && !href) {
+        var latest = Array.from(document.querySelectorAll('a[href*="/releases/tag/"]')).find(function (a) {
+          return !a.closest('.markdown-body') && a.origin === location.origin &&
+            a.pathname.toLowerCase().startsWith(prefix.toLowerCase() + 'tag/');
+        });
+        if (latest) tag = decodeURIComponent(latest.pathname.slice(prefix.length + 4));
+      }
+      if (!tag && href) {
+        var fragment = new URL(href, location.href);
+        if (fragment.origin === location.origin &&
+            fragment.pathname.toLowerCase().startsWith(prefix.toLowerCase() + 'expanded_assets/')) {
+          tag = decodeURIComponent(fragment.pathname.slice(prefix.length + 'expanded_assets/'.length));
+        }
+      }
+      if (tag && tag !== '.' && tag !== '..') {
+        var url = prefix + 'expanded_assets/' + encodeURIComponent(tag);
+        if (!fragmentCache || fragmentCache.url !== url || Date.now() - fragmentCache.ts > 60000) {
+          var ctrl = new AbortController();
+          var timer = setTimeout(function () { ctrl.abort(); }, 4500);
+          var pending = fetch(url, {signal:ctrl.signal, credentials:'same-origin', redirect:'error'})
+            .then(async function (res) {
+              if (!res.ok) return [];
+              var tpl = document.createElement('template');
+              tpl.innerHTML = await res.text();
+              return pageAssets(tpl.content, repo, tag);
+            }).catch(function () { return []; }).finally(function () { clearTimeout(timer); });
+          fragmentCache = {url:url, ts:Date.now(), pending:pending};
+        }
+        releases = await fragmentCache.pending;
+      }
+    }
+    if (!releases.length || ghPath() !== path) return null;
+    return {repo:repo, releases:releases, release:releases[0], intro:pageIntro(),
+      notice:'已从网页读取附件 · 未使用 GitHub API'};
   }
 
   function matchesFilter(a) {
@@ -305,22 +361,18 @@
     state.assets = [];
     state.picked = {};
     render();
-    var res = await bgSend('list-assets', { repo: state.repo, tag: d.tag || 'latest' });
+    var before = ghPath();
+    var res = await readPage(state.repo).catch(function () { return null; });
+    if (before !== ghPath()) return;
+    if (!res) res = await bgSend('list-assets', { repo: state.repo, tag: d.tag || 'latest' });
+    if (before !== ghPath()) return;
     if (res && !res.error && res.release) {
       state.notice = res.notice || '';
       state.tag = res.release.tag;
       state.assets = res.release.assets || [];
     } else {
-      // API 不可用就退回页面 DOM
-      var dom = assetsFromDom();
-      if (dom.length) {
-        state.notice = '已从当前网页读取文件，部分文件可能缺少校验摘要。';
-        state.assets = dom;
-        state.tag = parseAssetUrl(dom[0].url).tag;
-      } else {
-        state.error = (res && res.error) || '没找到这个版本的资源';
-        if (res && res.releaseUrl) state.notice = '请先展开目标版本的 Assets，再重新打开下载面板。';
-      }
+      state.error = (res && res.error) || '没找到这个版本的资源';
+      if (res && res.releaseUrl) state.notice = '请先展开目标版本的 Assets，再重新打开下载面板。';
     }
     state.loading = false;
     await refreshHist();
@@ -329,7 +381,7 @@
      * 想下的没勾、不该下的却勾上了。选哪些文件是用户的事，这里只负责把清单列清楚。 */
     state.picked = {};
     render();
-    if (state.assets.length) probeBest();
+    if (state.assets.length && (!state.settings || state.settings.autoProbe)) probeBest();
     ensureUpdate();       // 顺手看一眼扩展有没有新版（后台有 6 小时缓存，几乎不打网络）
   }
 
@@ -346,7 +398,7 @@
   }
 
   /* ---------- 扩展自身升级提醒 ----------
-   * 后台查（走它那套多通道 API，国内也能通），这里只负责展示：
+   * 后台从官网读取静态版本信息，这里只负责展示。
    * 面板顶部一条「发现新版本」+ 收起状态下图标左上角一个小「新」角标。 */
 
   function updVisible() {
@@ -863,6 +915,7 @@
         url: a.url,
         asset: a.name,
         size: a.approximate ? 0 : a.size, digest: a.digest,
+        fromPage: !!a.approximate, intro: a.approximate ? pageIntro() : '',
         owner: state.owner,
         repo: state.repo.split('/')[1],
         tag: state.tag,
@@ -885,7 +938,17 @@
     setTimeout(function () { render(); startPoll(); }, 400);
   }
 
+  var mountedPath = '';
   function mount() {
+    if (mountedPath !== ghPath()) {
+      mountedPath = ghPath();
+      state.assets = [];
+      state.repo = state.tag = state.error = state.notice = '';
+      state.loading = state.open = false;
+      state.probe = null;
+      state.picked = {};
+      state.confirmAll = null;
+    }
     if (!detect()) {
       if (state.host) state.host.style.display = 'none';
       return;
@@ -934,8 +997,11 @@
     render();
     startPoll();
     var settings = await getSettings();
+    var group = pageAssets(document, p.owner + '/' + p.repo, p.tag)[0];
+    var asset = group && group.assets.find(function (a) { return a.name === p.asset; });
     var res = await bgSend('enqueue', {
       items: [{
+        fromPage: !!asset, digest: asset && asset.digest, intro: asset ? pageIntro() : '',
         url: url,
         asset: p.asset,
         owner: p.owner,
@@ -958,7 +1024,11 @@
   }
 
   try {
-    EXT.runtime.onMessage.addListener(function (msg) {
+    EXT.runtime.onMessage.addListener(function (msg, sender, respond) {
+      if (msg && msg.type === 'page-releases') {
+        readPage(msg.repo).then(respond, function () { respond(null); });
+        return true;
+      }
       if (msg && msg.type === 'open-panel') {
         state.open = true;
         render();

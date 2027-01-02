@@ -33,7 +33,7 @@ ${row('KuroCat-v5.1.3-macos-universal.dmg', '2e42bb1f2701725a93b1e74bb66e5a1c0b6
 
 const dom = new JSDOM(HTML, { url: 'https://github.com/qianyiai/KuroCat/releases/tag/v5.1.3', pretendToBeVisual: true, runScripts: 'outside-only' });
 const w = dom.window;
-const calls = { enqueue: [] };
+const calls = { enqueue: [], scans:0 };
 w.chrome = {
   runtime: {
     lastError: null, id: 'x',
@@ -41,7 +41,7 @@ w.chrome = {
     getManifest: () => ({ version: '1.4.7' }),
     sendMessage: (msg, cb) => {
       if (msg.type === 'enqueue') calls.enqueue.push(msg.items);
-      // list-assets 故意不回 release：模拟匿名额度用完，走 DOM 兜底
+      if (msg.type === 'list-assets') calls.scans++;
       const res = msg.type === 'enqueue' ? { added: (msg.items || []).length, blocked: 0, pending: 1 }
         : msg.type === 'state' ? { tasks: [], histVer: 0 }
           : msg.type === 'history' ? { hist: {}, ver: 0 }
@@ -72,7 +72,8 @@ const sr = w.document.getElementById('ghdl-host').shadowRoot;
 const fab = sr.getElementById('fab');
 if (fab) { fab.dispatchEvent(new w.MouseEvent('click', { bubbles: true })); await tick(200); }
 const text = sr.textContent || '';
-ok('网页兜底只读取当前仓库当前版本', !/previous\.zip|other\.zip/.test(text));
+ok('网页有附件不请求 API', calls.scans === 0);
+ok('网页只读取当前仓库当前版本', !/previous\.zip|other\.zip/.test(text));
 
 console.log('\n[1] 体积显示（API 限流，走页面兜底）');
 ok('77.8 MB 的 AppImage 显示 77.8 MB', /77\.8 MB/.test(text), text.slice(0, 120));

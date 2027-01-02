@@ -81,7 +81,11 @@ try {
   await page.locator('#btnScan').click();
   await page.getByText(/匿名出口.*本地时间/).waitFor();
   await sw.evaluate(()=>{chrome.tabs.create = opts => {globalThis.opened = opts.url;};});
-  await page.locator('#openReleases').click();
+  const button = page.locator('#openReleases');
+  const box = await button.boundingBox();
+  assert.ok(box.width > 130 && box.height <= 44 && Math.abs(box.x + box.width/2 - 200) < 10);
+  if (process.env.QUOTA_SCREENSHOT) await page.screenshot({path:process.env.QUOTA_SCREENSHOT,clip:{x:0,y:0,width:400,height:596}});
+  await button.click();
   await page.waitForTimeout(100);
   assert.equal(await sw.evaluate(()=>globalThis.opened),'https://github.com/test/limited/releases');
   const n = (await hits()).length;

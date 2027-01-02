@@ -76,7 +76,7 @@ pub(super) fn finish(
         }
         fs::rename(&part, dir.join(&row.target)).map_err(|e| format!("保存失败：{e}"))?;
         let _ = fs::remove_file(meta_path(dir, &row.target));
-        let note = if write_info(row, dir, size, check).is_err() {
+        let note = if write_info(row, dir).is_err() {
             "已完成，附档写入失败".into()
         } else {
             format!("完成 · {check}")
@@ -106,7 +106,7 @@ pub(super) fn finish(
     });
 }
 
-fn write_info(row: &Row, dir: &std::path::Path, size: u64, check: &str) -> std::io::Result<()> {
+fn write_info(row: &Row, dir: &std::path::Path) -> std::io::Result<()> {
     let repo = &row.repo;
     if repo.split('/').count() != 2
         || !repo.split('/').all(|v| {
@@ -117,52 +117,35 @@ fn write_info(row: &Row, dir: &std::path::Path, size: u64, check: &str) -> std::
     {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
+    // 所有平台共享项目目录。并发任务分别用 create_new 领取缺少的文件，
+    // 不截断已有说明，不因其他任务仍在写入而报错。
+    let project = dir.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let stem = repo.replace('/', "-");
     let url = format!("https://github.com/{repo}");
-    let save = |name: String, data: String| -> std::io::Result<()> {
-        let path = dir.join(name);
-        match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-        {
-            Ok(mut f) => f.write_all(data.as_bytes()),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && fs::read_to_string(&path).ok().as_ref() == Some(&data) =>
-            {
+    let save = |suffix: &str, data: String| -> std::io::Result<()> {
+        let path = project.join(format!("{stem}-{suffix}"));
+        match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(data.as_bytes()) {
+                    drop(file);
+                    let _ = fs::remove_file(path);
+                    return Err(e);
+                }
                 Ok(())
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => Ok(()),
             Err(e) => Err(e),
         }
     };
-    let stem = repo.replace('/', "-");
-    if cfg!(windows) {
-        save(
-            format!("{stem}-仓库.url"),
-            format!("[InternetShortcut]\r\nURL={url}\r\n"),
-        )?;
-    } else if cfg!(target_os = "macos") {
-        save(
-            format!("{stem}-仓库.webloc"),
-            format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>URL</key><string>{url}</string></dict></plist>"#
-            ),
-        )?;
-    } else {
-        save(
-            format!("{stem}-仓库.html"),
-            format!(
-                r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={url}"><a href="{url}">{repo}</a>"#
-            ),
-        )?;
-    }
     let intro = if row.intro.trim().is_empty() {
-        "作者未提供简介，请打开仓库查看 README。"
+        "请打开仓库查看 README。"
     } else {
         row.intro.trim()
     };
-    save(format!("{}.项目说明.txt",row.target), format!(
-        "\u{feff}{repo}\r\n{intro}\r\n\r\n仓库：{url}\r\n版本：{}\r\n原文件：{}\r\n保存为：{}\r\n大小：{size} 字节\r\n校验：{check}\r\n发布摘要：{}\r\n",
-        row.tag,row.asset,row.target,row.digest))
+    save("仓库.html", format!(
+        r#"<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url={url}"><title>{repo}</title><a href="{url}">打开 {repo}</a>"#
+    ))?;
+    save("项目说明.txt", format!(
+        "\u{feff}{repo}\r\n{intro}\r\n\r\n仓库：{url}\r\n发布页：{url}/releases\r\n"
+    ))
 }
